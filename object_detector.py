@@ -5,7 +5,12 @@ from ultralytics import YOLO
 # Hazardous objects that ACTUALLY exist in the COCO-80 class set that a stock
 # yolov8n/s.pt is trained on. Anything not in COCO (handgun, rifle, shotgun,
 # axe, ...) can never be detected by the stock model no matter the threshold.
-COCO_HAZARDOUS = ["knife", "scissors", "baseball bat", "bottle"]
+# NOTE: "bottle" and "scissors" were removed from the stock hazard list: with
+# COCO weights they are the main source of false weapon alerts (a pen or a
+# folded sheet of paper is routinely classified as scissors/knife, and every
+# water bottle next to a person alerted). A real weapon is expected to come
+# from a custom weapon model; the stock model is only a coarse fallback.
+COCO_HAZARDOUS = ["knife", "baseball bat"]
 
 # Keywords used to auto-detect weapon classes when a CUSTOM model is loaded.
 WEAPON_KEYWORDS = [
@@ -20,6 +25,14 @@ CUSTOM_MODEL_CANDIDATES = [
     "best.pt",
     "runs/detect/train/weights/best.pt",
 ]
+
+# Some classes are over-predicted by public weapon models (a mobile phone is
+# often labelled "handgun"). They need a higher confidence than the base
+# HAZARDOUS_CONF_THRESHOLD. Override per class with HAZARDOUS_CONF_HANDGUN etc.
+DEFAULT_CLASS_CONF_OVERRIDES = {
+    "handgun": 0.68,
+    "rifle": 0.68,
+}
 
 
 def find_weapon_model():
@@ -48,6 +61,9 @@ class ObjectDetector:
       no matter the confidence threshold. They are removed here (dead weight).
     - "bat" never matched COCO's actual class name, which is "baseball bat".
       Fixed to the correct string.
+    - "bottle" and "scissors" were removed from COCO_HAZARDOUS because they
+      caused the pen / folded-paper false weapon alerts; app.py also requires
+      repeated detections next to a person before raising a weapon alert.
     - Added `imgsz` param (default 320) — the old code ran this model at full
       frame resolution with no imgsz cap, which was actually the single most
       expensive call in the whole per-frame pipeline. Capping it here is one
@@ -96,12 +112,33 @@ class ObjectDetector:
         # Separate, tunable threshold for flagging as hazardous vs. just detecting.
         # If a weapon/object disappears when partially occluded (hand/body covering
         # part of it), try lowering this — tradeoff is more false positives.
+        # Default raised from 0.4 to 0.55 to cut pen / folded-paper false
+        # positives (COCO confuses thin objects with knife/scissors at low conf).
         self.hazardous_conf_threshold = float(
-            os.environ.get("HAZARDOUS_CONF_THRESHOLD", "0.4"))
+            os.environ.get("HAZARDOUS_CONF_THRESHOLD", "0.55"))
+
+        # Per-class confidence floors (e.g. handgun needs 0.68, not 0.55).
+        self.class_conf_thresholds = {}
+        for cls_name in self.hazardous_labels:
+            override = DEFAULT_CLASS_CONF_OVERRIDES.get(cls_name, 0.0)
+            env_key = "HAZARDOUS_CONF_" + str(cls_name).upper()
+            if env_key in os.environ:
+                try:
+                    override = float(os.environ[env_key])
+                except ValueError:
+                    pass
+            if override > 0:
+                self.class_conf_thresholds[cls_name] = max(
+                    self.hazardous_conf_threshold, override)
+
+    def threshold_for(self, class_name):
+        """Confidence a class must pass to be flagged (per-class overrides)."""
+        return self.class_conf_thresholds.get(
+            str(class_name).lower(), self.hazardous_conf_threshold)
 
     def _is_hazardous(self, class_name, conf):
         return (class_name.lower() in self.hazardous_labels
-                and conf > self.hazardous_conf_threshold)
+                and conf > self.threshold_for(class_name))
 
     def detect_objects(self, frame):
         """Run YOLO detection and return all results and hazardous objects."""

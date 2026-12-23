@@ -2,24 +2,47 @@
 # ENVIRONMENTS
 # -----------------------
 env/
-.conda/
+env.bak/
 venv/
+.venv/
+.conda/
 
 # -----------------------
-# PYTHON CACHE
+# PYTHON CACHE / BUILD
 # -----------------------
 __pycache__/
-*.pyc
+*.py[cod]
 *.pyo
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+build/
+dist/
+*.spec
 
 # -----------------------
-# LARGE FILES / MODELS
+# SECRETS / LOCAL CONFIG
+# -----------------------
+.env
+.env.*
+!.env.example
+
+# -----------------------
+# LARGE FILES / MODELS / MEDIA
 # -----------------------
 *.pt
 *.pth
 *.h5
 *.onnx
 *.engine
+*.ckpt
+*.safetensors
+*.avi
+*.mp4
+*.mov
+*.mkv
+*.webm
 
 # -----------------------
 # DATA & OUTPUTS
@@ -28,20 +51,26 @@ data/
 dataset/
 runs/
 logs/
+*.log
 
 # -----------------------
 # NOTEBOOKS / TEMP
 # -----------------------
-*.ipynb_checkpoints
+.ipynb_checkpoints/
+*.tmp
+*.temp
 
 # -----------------------
 # OS FILES
 # -----------------------
 .DS_Store
 Thumbs.db
+desktop.ini
 
 # -----------------------
-# EDITOR SETTINGS
+# EDITOR / TOOL SETTINGS
 # -----------------------
 .vscode/
 .idea/
+*.code-workspace
+.freebuff/

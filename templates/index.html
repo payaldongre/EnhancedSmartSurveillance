@@ -115,6 +115,7 @@
         /* Full-width video: no fixed pixel size, and object-fit keeps the correct
            aspect for both a landscape webcam and a portrait phone stream. */
         .video-stage {
+            position: relative;
             display: flex;
             align-items: center;
             justify-content: center;
@@ -608,6 +609,42 @@
             border-color: rgba(120, 200, 255, 0.9);
             color: #ffffff;
         }
+
+        /* Virtual-fence drawing overlay (user maps the zone on the video) */
+        #zone-canvas {
+            position: absolute;
+            inset: 0;
+            width: 100%;
+            height: 100%;
+            z-index: 5;
+            pointer-events: none;
+            display: block;
+        }
+        #zone-canvas.drawing {
+            pointer-events: auto;
+            cursor: crosshair;
+            touch-action: none;
+        }
+        .zone-controls {
+            display: flex;
+            flex-wrap: wrap;
+            gap: 0.5rem;
+            margin-top: 0.8rem;
+        }
+        .zone-controls .btn {
+            padding: 0.55rem 0.9rem;
+            font-size: 0.8rem;
+        }
+        .zone-del {
+            background: rgba(255, 107, 107, 0.25);
+            border: 1px solid #FF6B6B;
+            color: #FFC9C9;
+            border-radius: 6px;
+            cursor: pointer;
+            margin-left: 0.5rem;
+            padding: 0 0.45rem;
+            font-size: 0.75rem;
+        }
     </style>
 </head>
 <body>
@@ -634,6 +671,7 @@
             </h2>
             <div class="video-stage">
                 <img id="video-feed" src="/video_feed" alt="Video Feed Loading...">
+                <canvas id="zone-canvas"></canvas>
             </div>
 
             <div class="camera-tabs" id="camera-tabs"></div>
@@ -655,6 +693,7 @@
                 <button class="btn" onclick="toggleSystem()">⏸️ Pause/Resume</button>
                 <button class="btn" onclick="downloadReport()">📊 Generate Report</button>
                 <button class="btn" onclick="calibrateSensitivity()">⚙️ Detection Settings</button>
+                <button class="btn" onclick="startZoneDraw()">✏️ Draw Zone</button>
             </div>
             
             <div class="keyboard-shortcuts">
@@ -738,6 +777,12 @@
             <div class="zone-card">
                 <h2 class="card-title">🚧 Virtual Fence / Restricted Zones</h2>
                 <div id="zone-summary" style="font-size: 0.9rem; opacity: 0.9;">No zones configured.</div>
+                <div class="zone-controls">
+                    <button class="btn" id="zone-draw-start" onclick="startZoneDraw()">✏️ Draw Zone</button>
+                    <button class="btn" id="zone-draw-finish" onclick="finishZoneDraw()" disabled>✅ Save Zone</button>
+                    <button class="btn" id="zone-draw-cancel" onclick="cancelZoneDraw()">✖ Cancel</button>
+                </div>
+                <div id="zone-draw-hint" style="font-size: 0.82rem; opacity: 0.85; margin-top: 0.5rem;">Click "Draw Zone", then click points on the video to outline an area for the selected camera.</div>
                 <div class="weapons-list" id="zone-list" style="max-height: 180px;"></div>
             </div>
 
@@ -801,7 +846,7 @@
         function updateStats() {
             if (!systemActive) return;
             
-            fetch('/api/stats')
+            fetch('/api/stats' + currentCameraQuery())
                 .then(response => response.json())
                 .then(data => {
                     document.getElementById('total-detections').textContent = data.total_detections;
@@ -848,7 +893,7 @@
                     // Check for new critical alerts
                     if (data.total_alerts > lastAlertCount) {
                         const latestAlert = data.alerts[0];
-                        if (latestAlert.type.includes('Fall') || latestAlert.type.includes('Abnormal') || latestAlert.type.includes('Weapon')) {
+                        if (latestAlert.type.includes('Fall') || latestAlert.type.includes('Abnormal') || latestAlert.type.includes('Weapon') || latestAlert.type.includes('Intrusion')) {
                             showEmergencyBanner();
                         }
                         lastAlertCount = data.total_alerts;
@@ -861,7 +906,7 @@
                         
                         return `
                             <div class="alert-item">
-                                <div class="alert-type">${alert.type}</div>
+                                <div class="alert-type">${alert.type}${alert.camera_id ? ' • ' + alert.camera_id : ''}</div>
                                 <div class="alert-time">${alert.timestamp}</div>
                                 <div>Confidence: ${(alert.confidence * 100).toFixed(1)}%</div>
                                 ${alert.details ? `<div style="font-size: 0.8rem; margin-top: 0.5rem; opacity: 0.8;">${alert.details}</div>` : ''}
@@ -906,7 +951,7 @@
         }
         
         function updateBehaviorAnalysis() {
-            fetch('/api/behavior_history')
+            fetch('/api/behavior_history' + currentCameraQuery())
                 .then(response => response.json())
                 .then(data => {
                     const behaviorList = document.getElementById('behavior-list');
@@ -938,7 +983,7 @@
         function updateDetections() {
             if (!systemActive) return;
 
-            fetch('/api/detections')
+            fetch('/api/detections' + currentCameraQuery())
                 .then(response => response.json())
                 .then(data => {
                     // Vehicles
@@ -976,11 +1021,13 @@
                     const z = data.fence || {};
                     document.getElementById('zone-summary').textContent =
                         `${z.zone_count || 0} zone(s) • ${z.intrusions || 0} intrusion(s) • ` +
-                        `${z.dwell_events || 0} dwell event(s)`;
+                        `${z.dwell_events || 0} dwell event(s)` +
+                        (z.active_intrusions ? ` • 🚨 ${z.active_intrusions} inside now` : '');
                     const zlist = document.getElementById('zone-list');
                     zlist.innerHTML = (z.zones && z.zones.length)
-                        ? z.zones.map(n => `<div class="zone-item">🚧 ${n}</div>`).join('')
-                        : '<div class="no-weapons">No zones configured.</div>';
+                        ? z.zones.map(n => `<div class="zone-item">🚧 ${n}` +
+                            `<button class="zone-del" title="Delete zone" onclick="deleteZone('${encodeURIComponent(n)}')">✖</button></div>`).join('')
+                        : '<div class="no-weapons">No zones configured. Use Draw Zone to map one on this camera.</div>';
                     document.getElementById('chip-zones').textContent = `🚧 Zones: ${z.zone_count || 0}`;
 
                     // Night mode + weapon model chips
@@ -1249,6 +1296,10 @@
         
         let activeCameraId = null;
 
+        function currentCameraQuery() {
+            return activeCameraId ? ('?camera=' + encodeURIComponent(activeCameraId)) : '';
+        }
+
         // Connection state reported per camera by /api/cameras (Issue 1):
         // "connecting" / "live" / "reconnecting" / "error: <reason>".
         function cameraStatusClass(status) {
@@ -1301,12 +1352,198 @@
 
         function selectCamera(cameraId) {
             activeCameraId = cameraId;
+            if (zoneDrawing) cancelZoneDraw();
             document.getElementById('video-feed').src = '/video_feed/' + encodeURIComponent(cameraId);
             document.querySelectorAll('.camera-tab').forEach(function (btn) {
                 btn.classList.toggle('active', btn.getAttribute('data-camera') === cameraId);
             });
+            updateStats();
+            updateDetections();
+            updateBehaviorAnalysis();
             loadCameras();   // refresh the status chip for the camera just selected
+            updateZoneDrawHint();
         }
+
+        // ---- Virtual fence drawing on the selected camera's video ----
+        let zoneDrawing = false;
+        let zonePoints = [];
+
+        function getVideoContentRect() {
+            const img = document.getElementById('video-feed');
+            const rect = img.getBoundingClientRect();
+            const nw = img.naturalWidth, nh = img.naturalHeight;
+            if (!nw || !nh) {
+                return { left: rect.left, top: rect.top, width: rect.width, height: rect.height };
+            }
+            const scale = Math.min(rect.width / nw, rect.height / nh);
+            const cw = nw * scale, ch = nh * scale;
+            return {
+                left: rect.left + (rect.width - cw) / 2,
+                top: rect.top + (rect.height - ch) / 2,
+                width: cw,
+                height: ch
+            };
+        }
+
+        function resizeZoneCanvas() {
+            const canvas = document.getElementById('zone-canvas');
+            if (!canvas) return;
+            const stage = canvas.parentElement;
+            const w = Math.max(1, stage.clientWidth);
+            const h = Math.max(1, stage.clientHeight);
+            if (canvas.width !== w || canvas.height !== h) {
+                canvas.width = w;
+                canvas.height = h;
+            }
+            drawZoneOverlay();
+        }
+
+        function drawZoneOverlay() {
+            const canvas = document.getElementById('zone-canvas');
+            if (!canvas) return;
+            const ctx = canvas.getContext('2d');
+            const cRect = canvas.getBoundingClientRect();
+            ctx.clearRect(0, 0, canvas.width, canvas.height);
+            if (!zoneDrawing) return;
+            const content = getVideoContentRect();
+            if (!content.width || !content.height) return;
+            const offsetX = content.left - cRect.left;
+            const offsetY = content.top - cRect.top;
+
+            // Always show drawing-mode feedback on the video while drawing.
+            const bannerText = zonePoints.length === 0
+                ? `Drawing zone on ${activeCameraId || 'primary'} — click points on the video`
+                : `Drawing zone on ${activeCameraId || 'primary'} — ${zonePoints.length} point(s), click to add more`;
+            ctx.save();
+            ctx.font = 'bold 14px sans-serif';
+            const textWidth = ctx.measureText(bannerText).width;
+            const bw = Math.max(80, Math.min(content.width - 16, textWidth + 24));
+            ctx.fillStyle = 'rgba(0, 0, 0, 0.72)';
+            ctx.fillRect(offsetX + 8, offsetY + 8, bw, 32);
+            ctx.fillStyle = '#00e5ff';
+            ctx.textBaseline = 'middle';
+            ctx.fillText(bannerText, offsetX + 20, offsetY + 25);
+            ctx.restore();
+
+            if (zonePoints.length === 0) return;
+            const pts = zonePoints.map(function (p) {
+                return {
+                    x: offsetX + p[0] * content.width,
+                    y: offsetY + p[1] * content.height
+                };
+            });
+            ctx.strokeStyle = '#00e5ff';
+            ctx.fillStyle = 'rgba(0, 229, 255, 0.18)';
+            ctx.lineWidth = 2;
+            ctx.beginPath();
+            ctx.moveTo(pts[0].x, pts[0].y);
+            for (let i = 1; i < pts.length; i++) ctx.lineTo(pts[i].x, pts[i].y);
+            if (pts.length >= 3) { ctx.closePath(); ctx.fill(); }
+            ctx.stroke();
+            ctx.fillStyle = '#ffffff';
+            for (const p of pts) {
+                ctx.beginPath();
+                ctx.arc(p.x, p.y, 4, 0, Math.PI * 2);
+                ctx.fill();
+            }
+        }
+
+        function updateZoneDrawHint() {
+            const hint = document.getElementById('zone-draw-hint');
+            const finishBtn = document.getElementById('zone-draw-finish');
+            if (!hint || !finishBtn) return;
+            if (zoneDrawing) {
+                hint.textContent = `Drawing on camera "${activeCameraId || 'primary'}": ${zonePoints.length} point(s). Click the video to add points, then press Save Zone.`;
+                finishBtn.disabled = zonePoints.length < 3;
+            } else {
+                hint.textContent = 'Click "Draw Zone", then click points on the video to outline an area for the selected camera.';
+                finishBtn.disabled = true;
+            }
+        }
+
+        function startZoneDraw() {
+            zoneDrawing = true;
+            zonePoints = [];
+            const canvas = document.getElementById('zone-canvas');
+            if (canvas) canvas.classList.add('drawing');
+            updateZoneDrawHint();
+            resizeZoneCanvas();
+        }
+
+        function cancelZoneDraw() {
+            zoneDrawing = false;
+            zonePoints = [];
+            const canvas = document.getElementById('zone-canvas');
+            if (canvas) canvas.classList.remove('drawing');
+            updateZoneDrawHint();
+            drawZoneOverlay();
+        }
+
+        function finishZoneDraw() {
+            if (!zoneDrawing || zonePoints.length < 3) {
+                alert('Click at least 3 points on the video to outline the zone.');
+                return;
+            }
+            const name = prompt('Zone name:', 'Restricted Area');
+            if (!name) return;
+            const dwellRaw = prompt('Dwell time in seconds before a loitering alert:', '5');
+            const dwell = parseFloat(dwellRaw);
+            fetch('/api/zones', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({
+                    name: name,
+                    points: zonePoints.map(p => [Number(p[0].toFixed(4)), Number(p[1].toFixed(4))]),
+                    dwell_seconds: isNaN(dwell) ? 5 : dwell,
+                    camera_id: activeCameraId
+                })
+            })
+            .then(r => r.json())
+            .then(data => {
+                if (data.status === 'success') {
+                    cancelZoneDraw();
+                    updateDetections();
+                } else {
+                    alert('Could not save zone: ' + (data.message || 'unknown error'));
+                }
+            })
+            .catch(err => alert('Could not save zone: ' + err));
+        }
+
+        function deleteZone(encName) {
+            const name = decodeURIComponent(encName);
+            const cam = activeCameraId || '';
+            const url = '/api/zones/' + encodeURIComponent(name) +
+                (cam ? ('?camera=' + encodeURIComponent(cam)) : '');
+            fetch(url, { method: 'DELETE' })
+                .then(r => r.json())
+                .then(() => updateDetections())
+                .catch(err => console.error('Error deleting zone:', err));
+        }
+
+        (function setupZoneCanvas() {
+            const canvas = document.getElementById('zone-canvas');
+            if (!canvas) return;
+            canvas.addEventListener('click', function (e) {
+                if (!zoneDrawing) return;
+                const content = getVideoContentRect();
+                if (!content.width || !content.height) return;
+                // Map clicks anywhere on the stage into the visible video area,
+                // so clicks on letterbox edges still place a point.
+                const nx = Math.min(1, Math.max(0, (e.clientX - content.left) / content.width));
+                const ny = Math.min(1, Math.max(0, (e.clientY - content.top) / content.height));
+                zonePoints.push([nx, ny]);
+                updateZoneDrawHint();
+                drawZoneOverlay();
+            });
+            window.addEventListener('resize', resizeZoneCanvas);
+            if (window.ResizeObserver && canvas.parentElement) {
+                new ResizeObserver(resizeZoneCanvas).observe(canvas.parentElement);
+            }
+            const feedImg = document.getElementById('video-feed');
+            if (feedImg) feedImg.addEventListener('load', resizeZoneCanvas);
+            resizeZoneCanvas();
+        })();
 
         // Initial load
         updateStats();

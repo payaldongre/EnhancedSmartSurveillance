@@ -17,7 +17,7 @@ from ultralytics.nn.tasks import DetectionModel
 import traceback
 import sys
 
-from object_detector import ObjectDetector, find_weapon_model  # FIX: use the corrected module
+from object_detector import ObjectDetector, find_weapon_model
 from vehicle_detector import VehicleDetector
 from face_detector import FaceDetector
 from anpr import ANPRReader
@@ -29,28 +29,32 @@ from cameras import CAMERAS
 
 torch.serialization.add_safe_globals([DetectionModel])
 
+# Ultralytics leaves OpenCV using 1 thread on this setup, which made Haar face
+# detection take ~400 ms per pass instead of ~25 ms. Restore the CPU pool.
+try:
+    cv2.setNumThreads(max(1, os.cpu_count() or 4))
+except Exception:
+    pass
+
 # ------------------------------------------------------
 # Config (tunable)
 # ------------------------------------------------------
-PERSON_MODEL = "yolov8s.pt"  # FIX: "s" (small) trades speed for accuracy vs "n" (nano).
-                               # If lag is still your bigger problem than missed people,
-                               # switch this to "yolov8n.pt" — meaningfully faster, some
-                               # accuracy cost. Test both and pick per your demo needs.
-PERSON_IMGSZ = 320          # inference resolution for person tracking. Raise (e.g. 480)
-                             # if you're missing distant/small people and can afford the
-                             # extra latency; lower it if lag is still bad on your machine.
-PERSON_TRACKER = "bytetrack.yaml"  # FIX: ships with ultralytics, no extra install needed.
-                                    # Lighter/faster than the previous default (botsort.yaml).
+# Lag fixes: yolov8n is ~2.5x faster than yolov8s on CPU; tracking, pose and
+# weapon passes are throttled to different cadences; large frames are
+# downscaled before processing/streaming. All are env-overridable.
+PERSON_MODEL = os.environ.get("PERSON_MODEL", "yolov8n.pt")
+PERSON_IMGSZ = int(os.environ.get("PERSON_IMGSZ", "320"))
+PERSON_TRACKER = "bytetrack.yaml"
 
-OBJECT_DETECT_EVERY_N_FRAMES = 2   # FIX: the hazardous-object pass was the single most
-                                     # expensive call per frame (full-res, no imgsz cap).
-                                     # Running it every other frame roughly halves that cost;
-                                     # we keep drawing the last known boxes on skipped frames.
-
-POSE_ROI_MAX_DIM = 256      # FIX: cap each person's crop before MediaPipe pose estimation.
-                             # Cost multiplies with headcount (one call per person per frame),
-                             # so this matters most exactly when you have several people in
-                             # frame — like the 4-5 person screenshot that dropped FPS to ~3.
+PERSON_TRACK_EVERY_N_FRAMES = max(
+    1, int(os.environ.get("PERSON_TRACK_EVERY_N_FRAMES", "2")))
+POSE_EVERY_N_FRAMES = max(
+    1, int(os.environ.get("POSE_EVERY_N_FRAMES", "2")))
+OBJECT_DETECT_EVERY_N_FRAMES = max(
+    1, int(os.environ.get("OBJECT_DETECT_EVERY_N_FRAMES", "4")))
+POSE_ROI_MAX_DIM = 256
+MAX_PROCESS_WIDTH = int(os.environ.get("MAX_PROCESS_WIDTH", "640"))
+JPEG_QUALITY = int(os.environ.get("JPEG_QUALITY", "70"))
 
 RUNNING_SPEED_FRACTION = 0.20
 RUNNING_MOVEMENT_THRESHOLD = 0.06
@@ -61,8 +65,24 @@ DEBUG_RUNNING_LOG = False
 RUNNING_TORSO_SPEED = 0.6
 EMA_ALPHA = 0.6
 
+# Weapon confirmation (false-positive fix): a hazardous object must be seen in
+# several consecutive detection passes, close to a tracked person, before it
+# raises an alert. A pen or folded paper classified as "knife" flickers between
+# classes/frames; a real weapon is consistently detected.
 WEAPON_DETECTION_CONFIDENCE = 0.5
 WEAPON_PROXIMITY_THRESHOLD = 200
+WEAPON_CONFIRM_HITS = int(os.environ.get("WEAPON_CONFIRM_HITS", "3"))
+WEAPON_CANDIDATE_MAX_GAP = float(os.environ.get("WEAPON_CANDIDATE_MAX_GAP", "1.5"))
+WEAPON_ALERT_TIMEOUT = 6.0
+# Same-weapon double-count fix: overlapping boxes are merged, alerts are keyed
+# per person track, and the same weapon position is not counted again while it
+# stays within WEAPON_DUPLICATE_RADIUS px during the alert window.
+WEAPON_DEDUPE_IOU = 0.4
+WEAPON_DUPLICATE_RADIUS = float(
+    os.environ.get("WEAPON_DUPLICATE_RADIUS", "90"))
+# The weapon model often calls a mobile phone "handgun". These labels are
+# checked against the COCO "cell phone" boxes from the person tracker.
+GUN_LABELS = ("handgun", "pistol", "gun", "rifle", "shotgun")
 
 
 # ------------------------------------------------------
@@ -82,26 +102,10 @@ ENABLE_NIGHT_VISION = _env_flag("ENABLE_NIGHT_VISION", True)
 FACE_PRIVACY_BLUR = _env_flag("FACE_PRIVACY_BLUR", False)
 ALERT_ON_NEW_VEHICLE = _env_flag("ALERT_ON_NEW_VEHICLE", False)
 
-# Issue 2: face detection (a Haar cascade over the full frame) and ANPR OCR are
-# the CPU-bound extras that are easy to keep paying for even when nothing relevant
-# is on screen. They are now throttled harder AND gated on there actually being a
-# person / vehicle in frame. Read the [Timing] breakdown logged by
-# video_processing_thread before tuning these further.
 FACE_DETECT_EVERY_N_FRAMES = int(os.environ.get("FACE_DETECT_EVERY_N_FRAMES", "8"))
-ANPR_EVERY_N_FRAMES = int(os.environ.get("ANPR_EVERY_N_FRAMES", "15"))  # used for id-less vehicles
+ANPR_EVERY_N_FRAMES = int(os.environ.get("ANPR_EVERY_N_FRAMES", "15"))
 ANPR_MAX_NEW_PER_FRAME = int(os.environ.get("ANPR_MAX_NEW_PER_FRAME", "1"))
-# Camera list. The cameras live in cameras.py so you can add/remove them in
-# code (no `set` command needed); the FIRST entry is the analytics camera that
-# runs the full AI pipeline, and any further entries stream live to the same
-# dashboard. See cameras.py for the entry format.
-#
-# Fallbacks, used only when cameras.py defines no cameras:
-#   CAMERA_SOURCES (comma-separated `id=source` entries), then the legacy
-#   CAMERA_ID / CAMERA_INDEX pair.
-# Issue 3: the dashboard now shows the feed full-width, where 640x480 looked soft
-# once stretched. 1280x720 is the new default; a per-camera width/height in
-# cameras.py still wins, and narrower resolutions cost less CPU per frame — the
-# [Timing] log shows what the extra pixels actually cost on your machine.
+
 DEFAULT_CAMERA_WIDTH = int(os.environ.get("CAMERA_WIDTH", "1280"))
 DEFAULT_CAMERA_HEIGHT = int(os.environ.get("CAMERA_HEIGHT", "720"))
 
@@ -128,11 +132,7 @@ def _camera_entries_from_env():
 
 
 def _camera_entries():
-    """Resolve every camera to a dict of id/source/width/height.
-
-    cameras.py wins when it defines any camera; otherwise the env fallbacks
-    keep the previous single-camera behavior working unchanged.
-    """
+    """Resolve every camera to a dict of id/source/width/height."""
     raw = list(CAMERAS) if CAMERAS else _camera_entries_from_env()
     entries = []
     for cam in raw:
@@ -151,13 +151,14 @@ def _camera_entries():
 
 
 _PRIMARY_CAMERA, _EXTRA_CAMERAS = _camera_entries()
+_ALL_CAMERA_ENTRIES = [_PRIMARY_CAMERA] + list(_EXTRA_CAMERAS)
 CAMERA_ID = _PRIMARY_CAMERA["id"]
 CAMERA_INDEX = _PRIMARY_CAMERA["source"]
 CAMERA_WIDTH = _PRIMARY_CAMERA["width"]
 CAMERA_HEIGHT = _PRIMARY_CAMERA["height"]
+SYSTEM_START = time.time()
 
-# FIX: detect device BEFORE creating either model, so both can be told
-# explicitly which device to use rather than relying on Ultralytics' auto-detect.
+# Detect the device once so every camera pipeline is told the same device.
 device_in_use = "GPU (CUDA)" if torch.cuda.is_available() else "CPU"
 INFERENCE_DEVICE = 0 if torch.cuda.is_available() else "cpu"
 print(f"Inference device: {device_in_use} | torch {torch.__version__}"
@@ -171,134 +172,82 @@ if not torch.cuda.is_available():
 print("Note: MediaPipe Pose always runs on CPU regardless of this setting — the "
       "Windows pip build has no GPU delegate. Only the two YOLO calls get the GPU boost.")
 
-# Prefer a custom weapon checkpoint (Roboflow knife+gun best.pt) when present;
-# otherwise fall back to stock COCO (knife / scissors / baseball bat / bottle).
+# Prefer a custom weapon checkpoint when present; otherwise stock COCO fallback.
 WEAPON_MODEL_PATH = find_weapon_model()
 if WEAPON_MODEL_PATH:
     print(f"Custom weapon model found: {WEAPON_MODEL_PATH}")
 else:
     print("No custom weapon model found — falling back to the stock COCO model.")
 
-object_detector = ObjectDetector(WEAPON_MODEL_PATH or "yolov8n.pt",
-                                 imgsz=320, device=INFERENCE_DEVICE)
-_od_stats = object_detector.stats()
-if _od_stats["custom_weapon_model"]:
-    print(f"Custom weapon model classes: {_od_stats['model_classes']}")
-    print(f"Flagging as hazardous: {_od_stats['hazardous_classes']} "
-          "(override with HAZARDOUS_LABELS=knife,gun)")
+mp_pose = mp.solutions.pose
+mp_drawing = mp.solutions.drawing_utils
 
-# ------------------------------------------------------
-# Added capability modules (each documented in its own file)
-# ------------------------------------------------------
-vehicle_detector = VehicleDetector()
-face_detector = FaceDetector(enabled=ENABLE_FACE_DETECTION, privacy_blur=FACE_PRIVACY_BLUR)
-anpr_reader = ANPRReader(enabled=ENABLE_ANPR, gpu=torch.cuda.is_available())
-virtual_fence = VirtualFence(enabled=ENABLE_VIRTUAL_FENCE)
-night_vision = NightVision(enabled=ENABLE_NIGHT_VISION)
+# Shared integrations / persistence.
 c2_client = C2Client()
 event_store = EventStore()
-
-print(f"ANPR backend: {anpr_reader.backend} | Faces: "
-      f"{'on' if face_detector.available else 'unavailable'} | "
-      f"Zones: {len(virtual_fence.list_zones())} | "
-      f"C2: {'on' if c2_client.enabled else 'off'}")
-if ENABLE_VIRTUAL_FENCE and not virtual_fence.list_zones():
-    print("[VirtualFence] WARNING: no zones loaded — the virtual fence will not fire. "
-          "Add one via zones.json or POST /api/zones.")
-
-
-def _camera_listing():
-    """Uniform list of every configured camera for the dashboard/API."""
-    cams = [{
-        'camera_id': CAMERA_ID,
-        'source': CAMERA_INDEX,
-        'detect': True,
-        'running': latest_frame is not None,
-        # "connecting" / "live" / "reconnecting" / "error: <reason>"
-        'status': _PRIMARY_GRABBER.status if _PRIMARY_GRABBER is not None else "connecting",
-        'resolution': (_PRIMARY_GRABBER.resolution() if _PRIMARY_GRABBER is not None
-                       else f"{CAMERA_WIDTH}x{CAMERA_HEIGHT} (requested)"),
-        'fps': round(system_stats.get('fps', 0), 1),
-    }]
-    cams += [cam.public_stats() for cam in _STREAM_CAMERAS]
-    return cams
-
 
 app = Flask(__name__)
 
 # ------------------------------------------------------
-# Global state
+# Global state shared by all cameras
 # ------------------------------------------------------
-latest_frame = None
 lock = threading.Lock()
 alerts_list = []
-# The analytics camera's FrameGrabber (assigned in video_processing_thread); read
-# by /api/cameras so the dashboard can show a real per-camera connection status.
-_PRIMARY_GRABBER = None
-system_stats = {
-    'total_detections': 0,
-    'falls_detected': 0,
-    'abnormal_behaviors': 0,
-    'weapons_detected': 0,
-    'system_uptime': time.time(),
-    'fps': 0,
-    'pose_detections': 0,
-    'vehicles_detected': 0,
-    'vehicles_in_frame': 0,
-    'vehicles_by_type': {},
-    'faces_in_frame': 0,
-    'plates_read': 0,
-    'intrusions': 0,
-    'night_mode': False,
-    'brightness': 0.0,
-    'motion': False,
-    'c2_enabled': False,
-    'c2_sent': 0,
-    'c2_queued': 0
-}
 
-print("Loading AI models... Please wait...")
-model = YOLO(PERSON_MODEL)
 
-mp_pose = mp.solutions.pose
-mp_drawing = mp.solutions.drawing_utils
-pose = mp_pose.Pose(
-    static_image_mode=False,
-    model_complexity=0,
-    enable_segmentation=False,
-    min_detection_confidence=0.5,
-    min_tracking_confidence=0.5
-)
-print("AI models loaded successfully!")
+def log_alert(alert_type, confidence=0.0, details="", data=None,
+              camera_id=None, pipe=None):
+    global alerts_list
+    timestamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    cam_id = camera_id or CAMERA_ID
+    alert_data = {
+        'timestamp': timestamp,
+        'type': alert_type,
+        'confidence': confidence,
+        'details': details,
+        'id': len(alerts_list) + 1,
+        'camera_id': cam_id,
+        'data': data or {}
+    }
+    alerts_list.insert(0, alert_data)
+    if len(alerts_list) > 50:
+        alerts_list = alerts_list[:50]
 
-last_alert_time = 0
-last_plate_by_track = {}   # track_id -> last plate read (avoids re-alerting the same plate)
-anpr_attempted_tracks = set()  # vehicle track_ids already OCR'd; ANPR tries each once
-pose_behavior_persisted = {}   # track_id -> last behaviour written to the pose-sequence store
-alert_cooldown = 3
-active_weapon_alerts = {}   # (track_id, weapon_label) -> last_seen_time — see FIX note below
-WEAPON_ALERT_TIMEOUT = 6.0  # seconds a weapon can go undetected near this person before
-                             # a reappearance counts as a genuinely new event
+    if pipe is not None:
+        pipe.note_alert(alert_type)
 
-# FIX (critical): these were previously single global deques SHARED across every
-# person in frame. With more than one person tracked, person B's "movement" would
-# be computed against person A's landmarks (whoever was processed last, possibly
-# in the very same frame) instead of B's own previous frame — two different
-# people at different screen positions look like a huge, spurious movement no
-# matter how still everyone actually is. This is why every bounding box flashed
-# "Running Detected (0.80)" simultaneously regardless of headcount. Now keyed
-# per track_id so each person is only ever compared against themselves.
-# Each pose_history entry is (landmarks, timestamp) so movement can also be
-# normalized by real elapsed time (see NOMINAL_FRAME_DT below) instead of
-# assuming a fixed ~30fps frame interval that low-FPS runs don't actually hit.
-NOMINAL_FRAME_DT = 1.0 / 30.0  # the frame interval the original thresholds were tuned for
-pose_history_by_track = defaultdict(lambda: deque(maxlen=RUNNING_DETECTION_FRAMES))
-behavior_buffer_by_track = defaultdict(lambda: deque(maxlen=RUNNING_DETECTION_FRAMES))
-recent_behaviors_log = deque(maxlen=50)  # for the /api/behavior_history endpoint only
-loitering_tracker = {}
+    print(f"ALERT [{cam_id}]: {alert_type} at {timestamp} - {details}")
 
-# Shared state for the last hazardous-object detection pass (reused on skipped frames)
-last_hazardous_detections = []
+    event_store.append_alert(alert_data)
+    try:
+        event = build_event(alert_type, confidence, cam_id, details,
+                            source_id=c2_client.source_id, data=data)
+        event_store.append_event(event)
+        c2_client.publish(event)
+    except Exception as exc:  # never let integration break the pipeline
+        print(f"[C2] publish failed: {exc}")
+
+
+def _handle_zone_event(ev, pipe):
+    """Translate a virtual-fence event into the appropriate alert."""
+    if ev['type'] == 'intrusion':
+        pipe.alert_throttled(
+            ('zone-entry', ev['zone'], ev['track_id']), "Intrusion Detected", 0.9,
+            f"{ev['label']} entered restricted zone '{ev['zone']}'", cooldown=5.0,
+            data={'zone': ev['zone'], 'track_id': ev['track_id'], 'label': ev['label']})
+    elif ev['type'] == 'dwell':
+        pipe.alert_throttled(
+            ('zone-dwell', ev['zone'], ev['track_id']), "Restricted Zone Dwell", 0.8,
+            f"{ev['label']} loitering in '{ev['zone']}' for {ev.get('seconds', 0)}s",
+            cooldown=15.0,
+            data={'zone': ev['zone'], 'track_id': ev['track_id'],
+                  'seconds': ev.get('seconds')})
+
+
+# ------------------------------------------------------
+# Helpers
+# ------------------------------------------------------
+NOMINAL_FRAME_DT = 1.0 / 30.0
 
 
 def torso_size(landmarks):
@@ -309,7 +258,8 @@ def torso_size(landmarks):
         left_hip = landmarks[mp_pose.PoseLandmark.LEFT_HIP.value]
         right_hip = landmarks[mp_pose.PoseLandmark.RIGHT_HIP.value]
 
-        shoulder_width = math.hypot(left_shoulder.x - right_shoulder.x, left_shoulder.y - right_shoulder.y)
+        shoulder_width = math.hypot(left_shoulder.x - right_shoulder.x,
+                                    left_shoulder.y - right_shoulder.y)
         hip_center_y = (left_hip.y + right_hip.y) / 2.0
         shoulder_center_y = (left_shoulder.y + right_shoulder.y) / 2.0
         torso_height = abs(hip_center_y - shoulder_center_y)
@@ -318,21 +268,112 @@ def torso_size(landmarks):
         return 1.0
 
 
-class PoseAnalyzer:
-    """Class to analyze human poses and detect abnormal behaviors.
+def _iter_person_boxes(yolo_results):
+    """Return [(track_id, (x1, y1, x2, y2))] for tracked people in this frame."""
+    boxes = getattr(yolo_results, "boxes", None)
+    if boxes is None or getattr(boxes, "id", None) is None:
+        return []
+    people = []
+    try:
+        for box in boxes:
+            try:
+                if int(box.cls) != 0 or float(box.conf) <= 0.4:
+                    continue
+                tid = int(box.id) if box.id is not None else -1
+                people.append((tid, tuple(map(int, box.xyxy[0]))))
+            except Exception:
+                continue
+    except Exception:
+        return []
+    return people
 
-    FIX: this class's classify_behavior() is now ONLY used as the fallback
-    signal that feeds the single, torso-normalized running/fall/abnormal
-    decision made once per frame in video_processing_thread(). Previously,
-    its raw (non-normalized) movement_intensity threshold was ALSO used a
-    second time, later in the loop, to independently re-classify and
-    re-draw the behavior label — overwriting the better, normalized result.
-    That duplicate pass is what caused "running" to fire on stationary
-    people: any bounding-box jitter shifts every landmark (nose included)
-    between frames, spiking raw movement_intensity even when the person
-    hasn't moved. It has been removed; there is now exactly one
-    classification path per frame.
-    """
+
+def _object_near_bbox(obj_bbox, person_bbox):
+    """True when the object's centre falls inside the person's (slightly
+    expanded) box — i.e. the object is held by or right next to that person."""
+    x1, y1, x2, y2 = obj_bbox
+    px1, py1, px2, py2 = person_bbox
+    pw, ph = max(1, px2 - px1), max(1, py2 - py1)
+    mx, my = 0.15 * pw, 0.15 * ph
+    cx, cy = (x1 + x2) / 2.0, (y1 + y2) / 2.0
+    return (px1 - mx) <= cx <= (px2 + mx) and (py1 - my) <= cy <= (py2 + my)
+
+
+def _iou_xyxy(a, b):
+    ax1, ay1, ax2, ay2 = a
+    bx1, by1, bx2, by2 = b
+    ix1, iy1 = max(ax1, bx1), max(ay1, by1)
+    ix2, iy2 = min(ax2, bx2), min(ay2, by2)
+    iw, ih = max(0, ix2 - ix1), max(0, iy2 - iy1)
+    inter = iw * ih
+    if inter <= 0:
+        return 0.0
+    union = (ax2 - ax1) * (ay2 - ay1) + (bx2 - bx1) * (by2 - by1) - inter
+    return inter / union if union > 0 else 0.0
+
+
+def _class_name_for(names, cls_id):
+    if names is None:
+        return ""
+    try:
+        if isinstance(names, dict):
+            return str(names.get(int(cls_id),
+                             names.get(str(cls_id), ""))).lower()
+        return str(names[int(cls_id)]).lower()
+    except Exception:
+        return ""
+
+
+def _cell_phone_boxes(yolo_results, names):
+    """COCO 'cell phone' boxes from the person tracker."""
+    boxes = getattr(yolo_results, "boxes", None)
+    if boxes is None or names is None:
+        return []
+    found = []
+    try:
+        for box in boxes:
+            try:
+                if _class_name_for(names, int(box.cls)) != "cell phone":
+                    continue
+                if float(box.conf) < 0.25:
+                    continue
+                found.append(tuple(map(int, box.xyxy[0])))
+            except Exception:
+                continue
+    except Exception:
+        return []
+    return found
+
+
+def _overlaps_any_bbox(box, others, min_iou=0.15):
+    x1, y1, x2, y2 = box
+    cx, cy = (x1 + x2) / 2.0, (y1 + y2) / 2.0
+    for other in others:
+        if _iou_xyxy(box, other) >= min_iou:
+            return True
+        ox1, oy1, ox2, oy2 = other
+        ow, oh = max(1, ox2 - ox1), max(1, oy2 - oy1)
+        if ((ox1 - 0.1 * ow) <= cx <= (ox2 + 0.1 * ow)
+                and (oy1 - 0.1 * oh) <= cy <= (oy2 + 0.1 * oh)):
+            return True
+    return False
+
+
+def _dedupe_hazardous(detections, iou_threshold=WEAPON_DEDUPE_IOU):
+    """Collapse multiple boxes the model puts on one physical weapon."""
+    ordered = sorted(detections,
+                     key=lambda d: float(d.get("conf", 0.0)), reverse=True)
+    kept = []
+    for det in ordered:
+        if any(_iou_xyxy(det["bbox"], k["bbox"]) >= iou_threshold
+               for k in kept):
+            continue
+        kept.append(det)
+    return kept
+
+
+class PoseAnalyzer:
+    """Class to analyze human poses and detect abnormal behaviors."""
 
     def __init__(self):
         self.normal_standing_threshold = 0.3
@@ -367,7 +408,8 @@ class PoseAnalyzer:
         else:
             verticality = 0.5
 
-        head_body_ratio = abs(nose.y - shoulder_center_y) / max(abs(shoulder_center_y - ankle_center_y), 0.1)
+        head_body_ratio = abs(nose.y - shoulder_center_y) / max(
+            abs(shoulder_center_y - ankle_center_y), 0.1)
 
         movement_intensity = 0.0
         vertical_velocity = 0.0
@@ -379,12 +421,8 @@ class PoseAnalyzer:
                           landmarks[mp_pose.PoseLandmark.RIGHT_HIP.value].y) / 2
             vertical_velocity = curr_hip_y - prev_hip_y
 
-            # FIX: rescale both deltas by how much real time actually passed vs. the
-            # ~30fps interval the fixed thresholds below were tuned for. Without this,
-            # a system running at 3 FPS (10x slower) sees 10x the real motion between
-            # samples and every threshold reads as triggered even when people are still.
             if dt and dt > 1e-6:
-                scale = min(NOMINAL_FRAME_DT / dt, 1.0)  # only ever discount, never amplify
+                scale = min(NOMINAL_FRAME_DT / dt, 1.0)
                 movement_intensity *= scale
                 vertical_velocity *= scale
 
@@ -445,118 +483,28 @@ class PoseAnalyzer:
 
         if abnormal_score > 0.4:
             return "abnormal", abnormal_score
-        else:
-            return "normal", 1.0 - abnormal_score
-
-
-pose_analyzer = PoseAnalyzer()
-
-
-def log_alert(alert_type, confidence=0.0, details="", data=None):
-    global alerts_list, system_stats
-    timestamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-    alert_data = {
-        'timestamp': timestamp,
-        'type': alert_type,
-        'confidence': confidence,
-        'details': details,
-        'id': len(alerts_list) + 1,
-        'data': data or {}
-    }
-    alerts_list.insert(0, alert_data)
-    if len(alerts_list) > 50:
-        alerts_list = alerts_list[:50]
-
-    if alert_type == "Fall Detected":
-        system_stats['falls_detected'] += 1
-    elif alert_type == "Abnormal Behavior":
-        system_stats['abnormal_behaviors'] += 1
-    elif alert_type == "Running Detected":
-        system_stats['abnormal_behaviors'] += 1
-    elif alert_type == "Loitering Detected":
-        system_stats['abnormal_behaviors'] += 1
-    elif alert_type == "Weapon Detected":
-        system_stats['weapons_detected'] += 1
-
-    print(f"ALERT: {alert_type} at {timestamp} - {details}")
-
-    # Persist to disk and forward to any configured Command & Control system.
-    event_store.append_alert(alert_data)
-    try:
-        event = build_event(alert_type, confidence, CAMERA_ID, details,
-                            source_id=c2_client.source_id, data=data)
-        event_store.append_event(event)
-        c2_client.publish(event)
-    except Exception as exc:  # never let integration break the pipeline
-        print(f"[C2] publish failed: {exc}")
+        return "normal", 1.0 - abnormal_score
 
 
 # ------------------------------------------------------
-# Per-key alert throttling.
-#
-# Unlike the single global `last_alert_time`/`alert_cooldown` pair (where one
-# alert type silences every other one for a few seconds), this keys the
-# cooldown by event identity so unrelated alerts can fire together while
-# repeats of the same event are still suppressed.
-# ------------------------------------------------------
-_throttle_last = {}
-
-
-def alert_throttled(key, alert_type, confidence=0.0, details="", cooldown=5.0, data=None):
-    now = time.time()
-    if now - _throttle_last.get(key, 0.0) < cooldown:
-        return False
-    _throttle_last[key] = now
-    log_alert(alert_type, confidence, details, data=data)
-    return True
-
-
-def _handle_zone_event(ev):
-    """Translate a virtual-fence event into the appropriate alert."""
-    if ev['type'] == 'intrusion':
-        alert_throttled(
-            ('zone-entry', ev['zone'], ev['track_id']), "Intrusion Detected", 0.9,
-            f"{ev['label']} entered restricted zone '{ev['zone']}'", cooldown=5.0,
-            data={'zone': ev['zone'], 'track_id': ev['track_id'], 'label': ev['label']})
-    elif ev['type'] == 'dwell':
-        alert_throttled(
-            ('zone-dwell', ev['zone'], ev['track_id']), "Restricted Zone Dwell", 0.8,
-            f"{ev['label']} loitering in '{ev['zone']}' for {ev.get('seconds', 0)}s",
-            cooldown=15.0,
-            data={'zone': ev['zone'], 'track_id': ev['track_id'],
-                  'seconds': ev.get('seconds')})
-
-
-# ------------------------------------------------------
-# Capture reliability (Issue 1) + per-stage timing (Issue 2).
-#
-# The grabber below is still a dedicated capture thread decoupled from
-# inference (so the stream keeps only the newest frame instead of building up
-# lag), but it now also owns its own reconnection: the previous version opened
-# cv2.VideoCapture(source) once with no retry, so a phone/IP camera that
-# dropped mid-session killed its feed for the rest of the run.
+# Capture reliability + per-stage timing.
 # ------------------------------------------------------
 CAMERA_RECONNECT_AFTER_FAILURES = int(
     os.environ.get("CAMERA_RECONNECT_AFTER_FAILURES", "20"))
-CAMERA_RECONNECT_BACKOFF_START = 1.0   # seconds before the first reopen attempt
-CAMERA_RECONNECT_BACKOFF_MAX = 10.0    # backoff ceiling — retries continue forever
+CAMERA_RECONNECT_BACKOFF_START = 1.0
+CAMERA_RECONNECT_BACKOFF_MAX = 10.0
 CAMERA_OPEN_TIMEOUT_MSEC = int(os.environ.get("CAMERA_OPEN_TIMEOUT_MSEC", "8000"))
 
 _OPEN_TIMEOUT_PROP = getattr(cv2, "CAP_PROP_OPEN_TIMEOUT_MSEC", None)
 _READ_TIMEOUT_PROP = getattr(cv2, "CAP_PROP_READ_TIMEOUT_MSEC", None)
 
-# Issue 2: how often the per-stage timing breakdown is logged (in frames).
 STAGE_REPORT_EVERY_N_FRAMES = int(os.environ.get("STAGE_REPORT_EVERY_N_FRAMES", "30"))
 STAGE_NAMES = ("night_vision", "person_tracking", "object_detection", "vehicle",
                "anpr", "face", "pose")
 
 
-def _log_stage_timing(stage_ms, frames, persons, poses):
-    """Log the measured per-frame cost of every pipeline stage.
-
-    Read THIS before tuning any throttle — it says where the time actually goes.
-    `other` is the loop's own bookkeeping / drawing / JPEG-encode remainder.
-    """
+def _log_stage_timing(stage_ms, frames, persons, poses, camera_id=""):
+    """Log the measured per-frame cost of every pipeline stage."""
     frames = max(1, frames)
     total = stage_ms.get("frame_total", 0.0) / frames
     parts = []
@@ -566,8 +514,8 @@ def _log_stage_timing(stage_ms, frames, persons, poses):
         accounted += ms
         parts.append(f"{name}={ms:.1f}ms")
     other = max(0.0, total - accounted)
-    print(f"[Timing] avg/frame over {frames} frames: total={total:.0f}ms "
-          f"(throughput ~{1000.0 / max(total, 1e-6):.1f} fps) | "
+    print(f"[Timing{' ' + camera_id if camera_id else ''}] avg/frame over {frames} frames: "
+          f"total={total:.0f}ms (throughput ~{1000.0 / max(total, 1e-6):.1f} fps) | "
           f"people={persons} poses={poses} | " + " ".join(parts) +
           f" | other={other:.1f}ms")
     if torch.cuda.is_available():
@@ -575,18 +523,12 @@ def _log_stage_timing(stage_ms, frames, persons, poses):
         reserved = torch.cuda.memory_reserved() / (1024 * 1024)
         print(f"[GPU] torch.cuda allocated={alloc:.0f}MB reserved={reserved:.0f}MB "
               "(non-zero / growing means this run really is inferring on CUDA)")
-class FrameGrabber:
-    """Continuously capture from `source`, reconnecting on its own when it drops.
 
-    `status` is one of "connecting", "live", "reconnecting" or "error: <reason>"
-    and is published per camera through /api/cameras, so the dashboard shows the
-    real connection state instead of a console-only message.
-    """
+
+class FrameGrabber:
+    """Continuously capture from `source`, reconnecting on its own when it drops."""
 
     def __init__(self, source=0, width=640, height=480):
-        # A numeric source (or numeric string) is a local camera index; any other
-        # string (a video-file path, or an RTSP/HTTP stream URL such as a phone
-        # running an "IP Webcam" style app) is opened as a stream.
         if isinstance(source, str) and source.strip().isdigit():
             source = int(source.strip())
         self.source = source
@@ -596,38 +538,25 @@ class FrameGrabber:
         self.lock = threading.Lock()
         self.frame = None
         self.frame_id = 0
-        self.frame_size = None          # actual (w, h), known once frames arrive
+        self.frame_size = None
         self.cap = None
         self.consecutive_failures = 0
         self.connected_once = False
         self.status = "connecting"
         self._backoff = CAMERA_RECONNECT_BACKOFF_START
 
-        # The capture thread always runs: it owns reconnection, so a camera that
-        # is absent at startup (or drops later) recovers by itself.
         self.running = True
         self.thread = threading.Thread(target=self._loop, daemon=True)
         self.thread.start()
 
-    # ------------------------------------------------------------ open / close
     def _candidate_backends(self):
-        """Backend hints to try, in order.
-
-        A local device index keeps DirectShow on Windows (previous behaviour).
-        Any non-numeric source is tried with the default backend first and then
-        with FFMPEG explicitly — FFMPEG's HTTP/RTSP handling is the part that
-        makes an IP-Webcam style stream come back reliably.
-        """
         if isinstance(self.source, int):
             return [cv2.CAP_DSHOW] if sys.platform.startswith("win") else [cv2.CAP_ANY]
         return [cv2.CAP_ANY, cv2.CAP_FFMPEG]
 
     def _open_capture(self):
-        """Open the source. Returns (cap, error_message), with cap=None on failure."""
         params = []
         if not isinstance(self.source, int):
-            # Connect/read timeout: a bad IP or an unreachable phone must fail the
-            # open quickly instead of hanging startup (or a reconnect) for minutes.
             if _OPEN_TIMEOUT_PROP is not None:
                 params += [int(_OPEN_TIMEOUT_PROP), int(CAMERA_OPEN_TIMEOUT_MSEC)]
             if _READ_TIMEOUT_PROP is not None:
@@ -641,7 +570,6 @@ class FrameGrabber:
                     try:
                         cap = cv2.VideoCapture(self.source, backend, params)
                     except TypeError:
-                        # OpenCV built without the params overload — open plainly.
                         cap = cv2.VideoCapture(self.source, backend)
                 else:
                     cap = cv2.VideoCapture(self.source, backend)
@@ -652,7 +580,7 @@ class FrameGrabber:
                 try:
                     cap.set(cv2.CAP_PROP_FRAME_WIDTH, self.width)
                     cap.set(cv2.CAP_PROP_FRAME_HEIGHT, self.height)
-                    cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)  # shallow buffer: prefer fresh frames
+                    cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
                 except Exception:
                     pass
                 return cap, ""
@@ -671,18 +599,15 @@ class FrameGrabber:
                 pass
 
     def _sleep_backoff(self):
-        """Wait the current backoff, then grow it (capped) for the next attempt."""
         time.sleep(self._backoff)
         self._backoff = min(self._backoff * 2, CAMERA_RECONNECT_BACKOFF_MAX)
 
-    # ------------------------------------------------------------------- loop
     def _loop(self):
         while self.running:
             if self.cap is None:
                 self.status = "reconnecting" if self.connected_once else "connecting"
                 cap, error = self._open_capture()
                 if cap is None:
-                    # Never give up: publish the reason and retry forever.
                     self.status = f"error: {error}"
                     print(f"[FrameGrabber] {self.source!r}: {error} — retrying in "
                           f"{self._backoff:.0f}s")
@@ -698,7 +623,7 @@ class FrameGrabber:
 
             try:
                 success, frame = self.cap.read()
-            except Exception as exc:      # some backends raise instead of returning False
+            except Exception as exc:
                 if self.consecutive_failures == 0:
                     print(f"[FrameGrabber] {self.source!r}: read raised {exc}")
                 success, frame = False, None
@@ -713,7 +638,6 @@ class FrameGrabber:
                     self.frame_id += 1
                 continue
 
-            # Failed read — reopen the capture after enough consecutive failures.
             self.consecutive_failures += 1
             if self.consecutive_failures >= CAMERA_RECONNECT_AFTER_FAILURES:
                 print(f"[FrameGrabber] {self.source!r}: "
@@ -726,7 +650,6 @@ class FrameGrabber:
                 time.sleep(0.01)
 
     def resolution(self):
-        """Actual captured resolution, or the requested one before any frame."""
         if self.frame_size:
             return f"{self.frame_size[0]}x{self.frame_size[1]}"
         return f"{self.width}x{self.height} (requested)"
@@ -741,615 +664,831 @@ class FrameGrabber:
 
 
 class StreamCamera:
-    """A lightweight live feed for an ADDITIONAL camera.
+    """One camera with its own capture, models, detectors and stats.
 
-    Extra cameras stream to the dashboard but deliberately skip the AI models:
-    each detection pipeline loads its own YOLO/MediaPipe instances and is
-    CPU-bound, so running the full stack per camera would multiply the load (and
-    the lag). Detection runs on the analytics camera — the first CAMERA_SOURCES
-    entry, or CAMERA_INDEX when CAMERA_SOURCES is unset. Promote a different
-    camera by putting it first.
+    Every configured camera runs the full AI pipeline now: person tracking,
+    pose/behaviour, weapon detection, vehicles, ANPR, faces, virtual fence and
+    night vision are all per-camera. Each pipeline has its own tracker and
+    detector instances so two cameras never mix track IDs or state.
     """
 
     def __init__(self, camera_id, source, width=640, height=480):
         self.id = camera_id
         self.source = str(source)
-        self.detect = False
+        self.detect = True
         self.latest_frame = None
+        self.latest_frame_seq = 0
         self._lock = threading.Lock()
         self.grabber = FrameGrabber(source, width, height)
-        # The stream thread stays up while the grabber reconnects in the
-        # background, so a camera that is absent at startup is not disabled for good.
         self.running = True
         self._last_frame_id = -1
         self.fps = 0.0
         self.thread = None
 
+        # Per-camera AI models (isolated trackers per camera).
+        self.model = YOLO(PERSON_MODEL)
+        self.pose = mp_pose.Pose(
+            static_image_mode=False,
+            model_complexity=0,
+            enable_segmentation=False,
+            min_detection_confidence=0.5,
+            min_tracking_confidence=0.5
+        )
+        self.pose_analyzer = PoseAnalyzer()
+        self.object_detector = ObjectDetector(WEAPON_MODEL_PATH or "yolov8n.pt",
+                                              imgsz=320, device=INFERENCE_DEVICE)
+        self.vehicle_detector = VehicleDetector()
+        self.face_detector = FaceDetector(enabled=ENABLE_FACE_DETECTION,
+                                          privacy_blur=FACE_PRIVACY_BLUR)
+        self.anpr_reader = ANPRReader(enabled=ENABLE_ANPR, gpu=torch.cuda.is_available())
+        self.virtual_fence = VirtualFence(enabled=ENABLE_VIRTUAL_FENCE, camera_id=camera_id)
+        self.night_vision = NightVision(enabled=ENABLE_NIGHT_VISION)
+
+        # Per-camera tracking / alert state.
+        self.last_alert_time = 0
+        self.alert_cooldown = 3
+        self.last_plate_by_track = {}
+        self.anpr_attempted_tracks = set()
+        self.pose_behavior_persisted = {}
+        self.active_weapon_alerts = {}
+        self.weapon_candidates = {}
+        self.confirmed_hazards = []
+        self._recent_weapon_positions = deque(maxlen=100)
+        self._last_pose_metrics = {}
+        self._last_poses_in_frame = 0
+        self.pose_history_by_track = defaultdict(lambda: deque(maxlen=RUNNING_DETECTION_FRAMES))
+        self.behavior_buffer_by_track = defaultdict(lambda: deque(maxlen=RUNNING_DETECTION_FRAMES))
+        self.recent_behaviors_log = deque(maxlen=50)
+        self.loitering_tracker = {}
+        self._throttle_last = {}
+
+        # Per-camera dashboard stats.
+        self.stats = {
+            'total_detections': 0,
+            'falls_detected': 0,
+            'abnormal_behaviors': 0,
+            'weapons_detected': 0,
+            'system_uptime': SYSTEM_START,
+            'fps': 0,
+            'pose_detections': 0,
+            'vehicles_detected': 0,
+            'vehicles_in_frame': 0,
+            'vehicles_by_type': {},
+            'faces_in_frame': 0,
+            'plates_read': 0,
+            'intrusions': 0,
+            'night_mode': False,
+            'brightness': 0.0,
+            'motion': False,
+            'c2_enabled': False,
+            'c2_sent': 0,
+            'c2_queued': 0,
+        }
+
+    # -------------------------------------------------------------- lifecycle
     def start(self):
         self.thread = threading.Thread(target=self._run, daemon=True)
         self.thread.start()
 
-    def _run(self):
-        # The grabber reconnects on its own, so this thread simply waits while the
-        # camera is absent and resumes as soon as it comes back. The live status is
-        # published through /api/cameras instead of a one-off console message.
-        print(f"[Camera {self.id}] streaming {self.source!r} "
-              f"(live view — AI detection runs on {CAMERA_ID})")
-        count = 0
-        start_time = time.time()
-        while True:
-            frame, frame_id = self.grabber.get_latest()
-            if frame is None or frame_id == self._last_frame_id:
-                time.sleep(0.005)
-                continue
-            self._last_frame_id = frame_id
-            frame = cv2.flip(frame, 1)
-            cv2.putText(frame, f"Cam: {self.id} (live view)", (10, 25),
-                        cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 255, 255), 2)
-            with self._lock:
-                ret, jpeg = cv2.imencode('.jpg', frame, [cv2.IMWRITE_JPEG_QUALITY, 80])
-                if ret:
-                    self.latest_frame = jpeg.tobytes()
-            count += 1
-            if count % 10 == 0:
-                now = time.time()
-                self.fps = 10.0 / max(1e-6, now - start_time)
-                start_time = now
+    def note_alert(self, alert_type):
+        if alert_type == "Fall Detected":
+            self.stats['falls_detected'] += 1
+        elif alert_type in ("Abnormal Behavior", "Running Detected", "Loitering Detected"):
+            self.stats['abnormal_behaviors'] += 1
+        elif alert_type == "Weapon Detected":
+            self.stats['weapons_detected'] += 1
+
+    def alert_throttled(self, key, alert_type, confidence=0.0, details="",
+                        cooldown=5.0, data=None):
+        key = (self.id,) + (key if isinstance(key, tuple) else (key,))
+        now = time.time()
+        if now - self._throttle_last.get(key, 0.0) < cooldown:
+            return False
+        self._throttle_last[key] = now
+        log_alert(alert_type, confidence, details, data=data,
+                  camera_id=self.id, pipe=self)
+        return True
+
+    def reset_state(self):
+        self.last_alert_time = 0
+        self.last_plate_by_track.clear()
+        self.anpr_attempted_tracks.clear()
+        self.pose_behavior_persisted.clear()
+        self.active_weapon_alerts.clear()
+        self.weapon_candidates.clear()
+        self.confirmed_hazards = []
+        self._recent_weapon_positions.clear()
+        self._last_pose_metrics.clear()
+        self._last_poses_in_frame = 0
+        self.pose_history_by_track.clear()
+        self.behavior_buffer_by_track.clear()
+        self.recent_behaviors_log.clear()
+        self.loitering_tracker.clear()
+        self._throttle_last.clear()
+        self.vehicle_detector.reset_stats()
+        self.anpr_reader.reset_stats()
+        self.virtual_fence.reset_stats()
+        self.night_vision.reset_stats()
+        self.face_detector.last_faces = []
+        self.face_detector.last_count = 0
+        for key in ('falls_detected', 'abnormal_behaviors', 'weapons_detected',
+                    'vehicles_detected', 'vehicles_in_frame', 'vehicles_by_type',
+                    'faces_in_frame', 'plates_read', 'intrusions'):
+            if key == 'vehicles_by_type':
+                self.stats[key] = {}
+            else:
+                self.stats[key] = 0
+
+    def stats_snapshot(self):
+        payload = dict(self.stats)
+        payload['camera_id'] = self.id
+        payload['vehicles_by_type'] = dict(self.stats.get('vehicles_by_type', {}))
+        return payload
+
+    def detection_snapshot(self):
+        return {
+            'vehicles': self.vehicle_detector.stats(),
+            'faces': self.face_detector.stats(),
+            'anpr': self.anpr_reader.stats(),
+            'fence': self.virtual_fence.stats(),
+            'night': self.night_vision.stats(),
+            'object_detector': self.object_detector.stats(),
+        }
 
     def public_stats(self):
         return {
             'camera_id': self.id,
             'source': self.source,
-            'detect': False,
+            'detect': True,
             'running': self.latest_frame is not None,
             'status': self.grabber.status,
             'resolution': self.grabber.resolution(),
-            'fps': round(self.fps, 1),
+            'fps': round(self.stats.get('fps', 0), 1),
         }
 
+    # ---------------------------------------------------------------- weapons
+    def _update_weapon_candidates(self, hazardous_detections, yolo_results):
+        """Confirm hazardous objects over several passes before alerting."""
+        now = time.time()
+        persons = _iter_person_boxes(yolo_results)
+        phone_boxes = _cell_phone_boxes(yolo_results,
+                                        getattr(self.model, "names", None))
+        confirmed = []
+        seen_tids = set()
 
-# Build the extra (live-only) cameras now that StreamCamera is defined. The
-# primary camera's analytics pipeline is started from __main__ below.
-_STREAM_CAMERAS = [StreamCamera(cam["id"], cam["source"], cam["width"], cam["height"])
-                   for cam in _EXTRA_CAMERAS]
-_STREAM_BY_ID = {cam.id: cam for cam in _STREAM_CAMERAS}
-
-
-def video_processing_thread():
-    global latest_frame, last_alert_time, system_stats, loitering_tracker
-    global last_hazardous_detections, _PRIMARY_GRABBER
-
-    grabber = FrameGrabber(CAMERA_INDEX, CAMERA_WIDTH, CAMERA_HEIGHT)
-    _PRIMARY_GRABBER = grabber
-    print(f"Capture started for camera {CAMERA_ID} ({CAMERA_INDEX!r}) — the grabber "
-          "reconnects automatically if the feed drops (status on /api/cameras)")
-    print("Starting video processing with pose estimation...")
-
-    frame_count = 0
-    start_time = time.time()
-    last_processed_frame_id = -1
-    # Issue 2: per-stage millisecond totals for the current reporting window.
-    # _log_stage_timing() prints the breakdown every STAGE_REPORT_EVERY_N_FRAMES
-    # frames so the real bottleneck is measured instead of guessed.
-    stage_ms = defaultdict(float)
-    stage_frames = 0
-
-    while True:
-        frame_start = time.time()
-        current_time = frame_start
-
-        frame, frame_id = grabber.get_latest()
-        if frame is None or frame_id == last_processed_frame_id:
-            time.sleep(0.005)
-            continue
-        last_processed_frame_id = frame_id
-
-        frame_count += 1
-        frame = cv2.flip(frame, 1)
-
-        # Night-time / low-light assessment; when dark, `enhanced` is a
-        # brightness-lifted copy used for both detection and display.
-        _t = time.perf_counter()
-        night_result = night_vision.analyze(frame)
-        stage_ms['night_vision'] += (time.perf_counter() - _t) * 1000
-        frame = night_result['enhanced']
-        night_motion = night_result['motion']
-        rgb_frame = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
-
-        # Person detection + tracking
-        _t = time.perf_counter()
-        yolo_results = model.track(
-            frame, persist=True, imgsz=PERSON_IMGSZ,
-            tracker=PERSON_TRACKER, device=INFERENCE_DEVICE, verbose=False
-        )[0]
-        stage_ms['person_tracking'] += (time.perf_counter() - _t) * 1000
-
-        # FIX: throttle the heaviest call (hazardous-object detection) instead
-        # of running it on every single frame; reuse last result in between.
-        if frame_count % OBJECT_DETECT_EVERY_N_FRAMES == 0:
-            _t = time.perf_counter()
-            all_detections, hazardous_detections = object_detector.detect_objects(frame)
-            stage_ms['object_detection'] += (time.perf_counter() - _t) * 1000
-            last_hazardous_detections = hazardous_detections
-        else:
-            hazardous_detections = last_hazardous_detections
-
-        # Cheapest person-presence signal available (the tracker's own boxes).
-        # Issue 2: face detection used to run on the throttled schedule even with
-        # nobody in frame — this gates it the same way ANPR is already gated on
-        # vehicles actually being present.
-        person_in_frame = False
-        _boxes = getattr(yolo_results, "boxes", None)
-        if _boxes is not None:
-            try:
-                for _box in _boxes:
-                    if int(_box.cls) == 0 and float(_box.conf) > 0.4:
-                        person_in_frame = True
-                        break
-            except Exception:
-                person_in_frame = False
-
-        annotated_frame = frame.copy()
-        # Virtual fence zones are drawn first so detections sit on top of them.
-        virtual_fence.draw(annotated_frame)
-        person_detected = False
-        current_behavior = "idle"
-        # FIX: these two are snapshot counts for THIS frame, not running totals —
-        # see note above system_stats['total_detections'] below for why.
-        persons_in_frame = 0
-        poses_in_frame = 0
-
-        # ------------------------------------------------------
-        # Vehicles — reuses the tracker's own boxes (no extra inference).
-        # ------------------------------------------------------
-        vehicle_dets = []
-        if ENABLE_VEHICLE_DETECTION:
-            _t = time.perf_counter()
-            vehicle_dets = vehicle_detector.process_boxes(
-                getattr(yolo_results, "boxes", None), frame)
-            stage_ms['vehicle'] += (time.perf_counter() - _t) * 1000
-            vehicle_detector.draw(annotated_frame, vehicle_dets)
-            system_stats['vehicles_detected'] = vehicle_detector.total_unique
-            system_stats['vehicles_in_frame'] = len(vehicle_dets)
-            system_stats['vehicles_by_type'] = dict(vehicle_detector.by_type)
-
-            for v in vehicle_dets:
-                vx1, vy1, vx2, vy2 = v['bbox']
-                vcx, vcy = (vx1 + vx2) // 2, (vy1 + vy2) // 2
-                if ENABLE_VIRTUAL_FENCE:
-                    for zone_event in virtual_fence.evaluate(
-                            v['track_id'],
-                            (vcx / frame.shape[1], vcy / frame.shape[0]),
-                            label='vehicle'):
-                        _handle_zone_event(zone_event)
-                if ALERT_ON_NEW_VEHICLE and v['track_id'] >= 0:
-                    alert_throttled(
-                        ('vehicle', v['track_id']), "Vehicle Detected", v['conf'],
-                        f"{v['class_name']} ({v['color']}) detected",
-                        cooldown=1e9,
-                        data={'class': v['class_name'], 'color': v['color']})
-
-        # ------------------------------------------------------
-        # ANPR — number-plate read: every new vehicle track is attempted once.
-        # ------------------------------------------------------
-        _t = time.perf_counter()
-        if ENABLE_ANPR and vehicle_dets:
-            tried_new = 0
-            for v in vehicle_dets:
-                tid = v['track_id']
-                if tid >= 0:
-                    # ByteTrack ids are stable: attempt each vehicle exactly once,
-                    # so a quick drive-by is not missed by periodic sampling.
-                    if tid in anpr_attempted_tracks:
-                        continue
-                    anpr_attempted_tracks.add(tid)
-                elif frame_count % ANPR_EVERY_N_FRAMES != 0:
-                    continue  # no stable id — fall back to periodic sampling
-                if tried_new >= ANPR_MAX_NEW_PER_FRAME:
-                    break
-                tried_new += 1
-                record = anpr_reader.read_plate(frame, v['bbox'], v['track_id'])
-                if not record:
+        for obj in _dedupe_hazardous(hazardous_detections):
+            x1, y1, x2, y2 = obj['bbox']
+            if (x2 - x1) < 8 or (y2 - y1) < 8:
+                continue
+            label = str(obj['class_name']).lower()
+            # The weapon model often calls a mobile phone "handgun". The COCO
+            # tracker sees the same box as "cell phone", so drop that hazard.
+            if label in GUN_LABELS and _overlaps_any_bbox(obj['bbox'], phone_boxes):
+                continue
+            ocx, ocy = (x1 + x2) / 2.0, (y1 + y2) / 2.0
+            best = None
+            best_dist = None
+            for tid, pbox in persons:
+                if not _object_near_bbox(obj['bbox'], pbox):
                     continue
-                anpr_reader.draw(annotated_frame, record)
-                if last_plate_by_track.get(record['track_id']) != record['plate']:
-                    last_plate_by_track[record['track_id']] = record['plate']
-                    log_alert("ANPR Plate Read", record['confidence'],
-                              f"Plate {record['plate']} on {v['class_name']}",
-                              data={'plate': record['plate'],
-                                    'vehicle': v['class_name'],
-                                    'track_id': record['track_id']})
-        system_stats['plates_read'] = anpr_reader.total_unique
-        stage_ms['anpr'] += (time.perf_counter() - _t) * 1000
+                pcx, pcy = (pbox[0] + pbox[2]) / 2.0, (pbox[1] + pbox[3]) / 2.0
+                dist = math.hypot(ocx - pcx, ocy - pcy)
+                if best is None or dist < best_dist:
+                    best = (tid, pbox)
+                    best_dist = dist
+            if best is None:
+                continue
+            tid, pbox = best
+            if tid in seen_tids:
+                # One physical weapon per person per pass (no double counting).
+                continue
+            seen_tids.add(tid)
+            # Keyed per person, not per class: class flicker on the same weapon
+            # must not produce a second count.
+            key = tid
 
-        # ------------------------------------------------------
-        # Faces — Haar cascade on the data bundled with OpenCV.
-        # Issue 2: only when faces could actually exist (a person is in frame) and
-        # only on the throttled schedule; with nobody present this now costs
-        # nothing instead of a full-frame cascade scan every few frames.
-        # ------------------------------------------------------
-        _t = time.perf_counter()
-        if (ENABLE_FACE_DETECTION and person_in_frame
-                and frame_count % FACE_DETECT_EVERY_N_FRAMES == 0):
-            face_detector.detect(frame, gray=cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY))
-            system_stats['faces_in_frame'] = face_detector.last_count
-        if ENABLE_FACE_DETECTION and person_in_frame:
-            face_detector.annotate(annotated_frame, face_detector.last_faces)
-        elif ENABLE_FACE_DETECTION:
-            # Nobody in frame: there are no faces to find, so drop the stale boxes.
-            face_detector.last_faces = []
-            face_detector.last_count = 0
-            system_stats['faces_in_frame'] = 0
-        stage_ms['face'] += (time.perf_counter() - _t) * 1000
+            cand = self.weapon_candidates.get(key)
+            if cand is None or (now - cand['last_ts']) > WEAPON_CANDIDATE_MAX_GAP:
+                cand = {'hits': 0, 'confs': deque(maxlen=5),
+                        'labels': deque(maxlen=5), 'last_ts': now}
+                self.weapon_candidates[key] = cand
+            cand['hits'] += 1
+            cand['confs'].append(float(obj['conf']))
+            cand['labels'].append(label)
+            cand['last_ts'] = now
 
-        # Draw + proximity-check hazardous objects
-        for obj in hazardous_detections:
-            x1, y1, x2, y2 = obj["bbox"]
-            label = obj["class_name"]
-            conf = obj["conf"]
+            mean_conf = sum(cand['confs']) / len(cand['confs'])
+            label_use = max(set(cand['labels']),
+                            key=lambda v: list(cand['labels']).count(v))
+            threshold = self.object_detector.threshold_for(label_use)
+            if cand['hits'] >= WEAPON_CONFIRM_HITS and mean_conf >= threshold:
+                confirmed.append({
+                    'obj': obj,
+                    'label': label_use,
+                    'conf': float(obj['conf']),
+                    'track_id': tid,
+                    'person_bbox': pbox,
+                    'distance': best_dist,
+                })
+                duplicate = any(
+                    now - seen['ts'] <= WEAPON_ALERT_TIMEOUT
+                    and math.hypot(ocx - seen['x'], ocy - seen['y'])
+                    <= WEAPON_DUPLICATE_RADIUS
+                    for seen in self._recent_weapon_positions
+                )
+                if key not in self.active_weapon_alerts and not duplicate:
+                    log_alert(
+                        "Weapon Detected", mean_conf,
+                        f"{label_use} confirmed near person "
+                        f"({cand['hits']} checks, distance {best_dist:.0f}px)",
+                        data={'label': label_use, 'track_id': tid,
+                              'confirmed_hits': cand['hits']},
+                        camera_id=self.id, pipe=self)
+                    self._recent_weapon_positions.append(
+                        {'x': ocx, 'y': ocy, 'ts': now})
+                self.active_weapon_alerts[key] = now
 
-            cv2.rectangle(annotated_frame, (x1, y1), (x2, y2), (0, 0, 255), 3)
-            cv2.putText(annotated_frame, f"{label} {conf:.2f}",
-                        (x1, y1 - 10), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 0, 255), 2)
+        self.confirmed_hazards = confirmed
+
+    # ------------------------------------------------------------------- loop
+    def _run(self):
+        grabber = self.grabber
+        print(f"[Camera {self.id}] pipeline started for {self.source!r}")
+        frame_count = 0
+        start_time = time.time()
+        last_processed_frame_id = -1
+        last_yolo_results = None
+        stage_ms = defaultdict(float)
+        stage_frames = 0
+
+        while True:
+            frame_perf_start = time.perf_counter()
+            current_time = time.time()
+
+            frame, frame_id = grabber.get_latest()
+            if frame is None or frame_id == last_processed_frame_id:
+                time.sleep(0.005)
+                continue
+            last_processed_frame_id = frame_id
+
+            frame_count += 1
+            frame = cv2.flip(frame, 1)
+            # Keep processing and the MJPEG stream light: large camera frames
+            # (e.g. 720p phones) are cut to MAX_PROCESS_WIDTH once here.
+            if MAX_PROCESS_WIDTH and frame.shape[1] > MAX_PROCESS_WIDTH:
+                _scale = MAX_PROCESS_WIDTH / float(frame.shape[1])
+                frame = cv2.resize(
+                    frame,
+                    (MAX_PROCESS_WIDTH,
+                     max(1, int(round(frame.shape[0] * _scale)))),
+                    interpolation=cv2.INTER_AREA)
+
+            # Night vision / low-light assessment.
+            _t = time.perf_counter()
+            night_result = self.night_vision.analyze(frame)
+            stage_ms['night_vision'] += (time.perf_counter() - _t) * 1000
+            frame = night_result['enhanced']
+            night_motion = night_result['motion']
+            rgb_frame = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+
+            # Person detection + tracking (throttled; cached boxes between
+            # tracking passes so the feed stays responsive on CPU).
+            _t = time.perf_counter()
+            track_ran = (last_yolo_results is None
+                         or frame_count % PERSON_TRACK_EVERY_N_FRAMES == 0)
+            if track_ran:
+                last_yolo_results = self.model.track(
+                    frame, persist=True, imgsz=PERSON_IMGSZ,
+                    tracker=PERSON_TRACKER, device=INFERENCE_DEVICE,
+                    verbose=False
+                )[0]
+            yolo_results = last_yolo_results
+            stage_ms['person_tracking'] += (time.perf_counter() - _t) * 1000
+
+            # Hazardous-object pass (throttled) + temporal confirmation.
+            detect_pass = (frame_count % OBJECT_DETECT_EVERY_N_FRAMES == 0)
+            if detect_pass:
+                _t = time.perf_counter()
+                all_detections, hazardous_detections = self.object_detector.detect_objects(frame)
+                stage_ms['object_detection'] += (time.perf_counter() - _t) * 1000
+                self._update_weapon_candidates(hazardous_detections, yolo_results)
+
+            # Cheapest person-presence signal (tracker's own boxes).
+            person_in_frame = False
+            _boxes = getattr(yolo_results, "boxes", None)
+            if _boxes is not None:
+                try:
+                    for _box in _boxes:
+                        if int(_box.cls) == 0 and float(_box.conf) > 0.4:
+                            person_in_frame = True
+                            break
+                except Exception:
+                    person_in_frame = False
+
+            annotated_frame = frame.copy()
+            self.virtual_fence.draw(annotated_frame)
+            person_detected = False
+            current_behavior = "idle"
+            persons_in_frame = 0
+            poses_in_frame = 0
+            pose_ran = (frame_count % POSE_EVERY_N_FRAMES == 0)
+
+            # ------------------------------------------------------
+            # Vehicles — reuses the tracker's own boxes (no extra inference).
+            # ------------------------------------------------------
+            vehicle_dets = []
+            if ENABLE_VEHICLE_DETECTION:
+                _t = time.perf_counter()
+                vehicle_dets = self.vehicle_detector.process_boxes(
+                    getattr(yolo_results, "boxes", None), frame)
+                stage_ms['vehicle'] += (time.perf_counter() - _t) * 1000
+                self.vehicle_detector.draw(annotated_frame, vehicle_dets)
+                self.stats['vehicles_detected'] = self.vehicle_detector.total_unique
+                self.stats['vehicles_in_frame'] = len(vehicle_dets)
+                self.stats['vehicles_by_type'] = dict(self.vehicle_detector.by_type)
+
+                fh, fw = frame.shape[:2]
+                for v in vehicle_dets:
+                    vx1, vy1, vx2, vy2 = v['bbox']
+                    vcx, vcy = (vx1 + vx2) // 2, (vy1 + vy2) // 2
+                    if ENABLE_VIRTUAL_FENCE:
+                        for zone_event in self.virtual_fence.evaluate(
+                                v['track_id'],
+                                (vcx / fw, vcy / fh),
+                                label='vehicle',
+                                bbox_norm=(vx1 / fw, vy1 / fh,
+                                           vx2 / fw, vy2 / fh)):
+                            _handle_zone_event(zone_event, self)
+                    if ALERT_ON_NEW_VEHICLE and v['track_id'] >= 0:
+                        self.alert_throttled(
+                            ('vehicle', v['track_id']), "Vehicle Detected", v['conf'],
+                            f"{v['class_name']} ({v['color']}) detected",
+                            cooldown=1e9,
+                            data={'class': v['class_name'], 'color': v['color']})
+
+            # ------------------------------------------------------
+            # ANPR — every new vehicle track is attempted once.
+            # ------------------------------------------------------
+            _t = time.perf_counter()
+            if ENABLE_ANPR and vehicle_dets:
+                tried_new = 0
+                for v in vehicle_dets:
+                    tid = v['track_id']
+                    if tid >= 0:
+                        if tid in self.anpr_attempted_tracks:
+                            continue
+                        self.anpr_attempted_tracks.add(tid)
+                    elif frame_count % ANPR_EVERY_N_FRAMES != 0:
+                        continue
+                    if tried_new >= ANPR_MAX_NEW_PER_FRAME:
+                        break
+                    tried_new += 1
+                    record = self.anpr_reader.read_plate(frame, v['bbox'], v['track_id'])
+                    if not record:
+                        continue
+                    self.anpr_reader.draw(annotated_frame, record)
+                    if self.last_plate_by_track.get(record['track_id']) != record['plate']:
+                        self.last_plate_by_track[record['track_id']] = record['plate']
+                        log_alert("ANPR Plate Read", record['confidence'],
+                                  f"Plate {record['plate']} on {v['class_name']}",
+                                  data={'plate': record['plate'],
+                                        'vehicle': v['class_name'],
+                                        'track_id': record['track_id']},
+                                  camera_id=self.id, pipe=self)
+            self.stats['plates_read'] = self.anpr_reader.total_unique
+            stage_ms['anpr'] += (time.perf_counter() - _t) * 1000
+
+            # ------------------------------------------------------
+            # Faces — Haar cascade on data bundled with OpenCV.
+            # ------------------------------------------------------
+            _t = time.perf_counter()
+            if (ENABLE_FACE_DETECTION and person_in_frame
+                    and frame_count % FACE_DETECT_EVERY_N_FRAMES == 0):
+                self.face_detector.detect(
+                    frame, gray=cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY))
+                self.stats['faces_in_frame'] = self.face_detector.last_count
+            if ENABLE_FACE_DETECTION and person_in_frame:
+                self.face_detector.annotate(annotated_frame, self.face_detector.last_faces)
+            elif ENABLE_FACE_DETECTION:
+                self.face_detector.last_faces = []
+                self.face_detector.last_count = 0
+                self.stats['faces_in_frame'] = 0
+            stage_ms['face'] += (time.perf_counter() - _t) * 1000
+
+            # Draw confirmed hazardous objects.
+            for haz in self.confirmed_hazards:
+                obj = haz['obj']
+                x1, y1, x2, y2 = obj["bbox"]
+                label = haz.get('label') or obj["class_name"]
+                conf = obj["conf"]
+                cv2.rectangle(annotated_frame, (x1, y1), (x2, y2), (0, 0, 255), 3)
+                cv2.putText(annotated_frame, f"{label} {conf:.2f} (confirmed)",
+                            (x1, y1 - 10), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 0, 255), 2)
+                pbox = haz.get('person_bbox')
+                if pbox:
+                    px1, py1, px2, py2 = pbox
+                    person_center = ((px1 + px2) // 2, (py1 + py2) // 2)
+                    obj_center = ((x1 + x2) // 2, (y1 + y2) // 2)
+                    cv2.line(annotated_frame, person_center, obj_center, (0, 0, 255), 2)
+                    cv2.putText(annotated_frame, "WEAPON ALERT!",
+                                (50, 100), cv2.FONT_HERSHEY_SIMPLEX, 1.2, (0, 0, 255), 3)
+
+            # Prune stale track state.
+            STALE_TRACK_SECONDS = 10.0
+            now_ts = time.time()
+            for tid, v in list(self.loitering_tracker.items()):
+                if 'positions' in v and len(v['positions']) > 0:
+                    last_pos_time = v['positions'][-1][2]
+                else:
+                    last_pos_time = v.get('start_time', v.get('last_seen', now_ts))
+                if now_ts - last_pos_time > STALE_TRACK_SECONDS:
+                    self.loitering_tracker.pop(tid, None)
+                    self.pose_history_by_track.pop(tid, None)
+                    self.pose_behavior_persisted.pop(tid, None)
+                    self.behavior_buffer_by_track.pop(tid, None)
+                    self._last_pose_metrics.pop(tid, None)
+
+            if ENABLE_VIRTUAL_FENCE:
+                self.virtual_fence.prune_stale()
+
+            for wkey, last_seen in list(self.active_weapon_alerts.items()):
+                if now_ts - last_seen > WEAPON_ALERT_TIMEOUT:
+                    self.active_weapon_alerts.pop(wkey, None)
+            for ckey, cand in list(self.weapon_candidates.items()):
+                if now_ts - cand['last_ts'] > WEAPON_ALERT_TIMEOUT:
+                    self.weapon_candidates.pop(ckey, None)
+            for entry in list(self._recent_weapon_positions):
+                if now_ts - entry['ts'] > WEAPON_ALERT_TIMEOUT:
+                    self._recent_weapon_positions.remove(entry)
 
             if yolo_results.boxes is not None and getattr(yolo_results.boxes, 'id', None) is not None:
                 for box in yolo_results.boxes:
                     cls_id = int(box.cls)
-                    if cls_id == 0:
-                        track_id_p = int(box.id) if box.id is not None else -1
-                        px1, py1, px2, py2 = map(int, box.xyxy[0])
-                        person_center = ((px1 + px2) // 2, (py1 + py2) // 2)
-                        obj_center = ((x1 + x2) // 2, (y1 + y2) // 2)
-                        distance = math.hypot(person_center[0] - obj_center[0],
-                                               person_center[1] - obj_center[1])
+                    conf = float(box.conf)
+                    track_id = int(box.id)
 
-                        if distance < WEAPON_PROXIMITY_THRESHOLD:
-                            current_time = time.time()
-                            # FIX: was a global 3s cooldown shared by every alert type —
-                            # a single bottle sitting near you re-fired and re-counted
-                            # every 3 seconds it stayed in frame, and repositioning it
-                            # made this worse (distance recompute), not better. Now
-                            # keyed per (this person, this weapon label): counts once
-                            # when the pairing STARTS, then just refreshes silently
-                            # while it continues, and only counts again if it's been
-                            # gone for WEAPON_ALERT_TIMEOUT seconds (i.e. actually a
-                            # new occurrence, not the same one still sitting there).
-                            weapon_key = (track_id_p, label)
-                            if weapon_key not in active_weapon_alerts:
-                                log_alert("Weapon Detected", conf,
-                                          f"{label} detected near person (Distance: {distance:.1f}px)")
-                            active_weapon_alerts[weapon_key] = current_time
-                            cv2.line(annotated_frame, person_center, obj_center, (0, 0, 255), 2)
-                            cv2.putText(annotated_frame, "WEAPON ALERT!",
-                                        (50, 100), cv2.FONT_HERSHEY_SIMPLEX, 1.5, (0, 0, 255), 3)
+                    if cls_id != 0 or conf <= 0.4:
+                        continue
 
-        # Prune stale loitering_tracker entries
-        STALE_TRACK_SECONDS = 10.0
-        now_ts = current_time
-        for tid, v in list(loitering_tracker.items()):
-            if 'positions' in v and len(v['positions']) > 0:
-                last_pos_time = v['positions'][-1][2]
-            else:
-                last_pos_time = v.get('start_time', v.get('last_seen', now_ts))
-            if now_ts - last_pos_time > STALE_TRACK_SECONDS:
-                loitering_tracker.pop(tid, None)
-                pose_history_by_track.pop(tid, None)
-                pose_behavior_persisted.pop(tid, None)
-                behavior_buffer_by_track.pop(tid, None)
+                    person_detected = True
+                    persons_in_frame += 1
 
-        # Prune weapon-alert keys that haven't been refreshed recently — lets a
-        # genuinely new occurrence (weapon reappears after being gone a while) count again
-        if ENABLE_VIRTUAL_FENCE:
-            virtual_fence.drop_tracks(set(loitering_tracker.keys()))
+                    x1, y1, x2, y2 = map(int, box.xyxy[0])
+                    center_x, center_y = (x1 + x2) // 2, (y1 + y2) // 2
 
-        for wkey, last_seen in list(active_weapon_alerts.items()):
-            if now_ts - last_seen > WEAPON_ALERT_TIMEOUT:
-                active_weapon_alerts.pop(wkey, None)
+                    if ENABLE_VIRTUAL_FENCE:
+                        fh, fw = frame.shape[:2]
+                        for zone_event in self.virtual_fence.evaluate(
+                                track_id,
+                                (center_x / fw, center_y / fh),
+                                label='person',
+                                bbox_norm=(x1 / fw, y1 / fh,
+                                           x2 / fw, y2 / fh)):
+                            _handle_zone_event(zone_event, self)
 
-        if yolo_results.boxes is not None and getattr(yolo_results.boxes, 'id', None) is not None:
-            for box in yolo_results.boxes:
-                cls_id = int(box.cls)
-                conf = float(box.conf)
-                track_id = int(box.id)
+                    detections = [(track_id, x1, y1, x2, y2, "person")]
+                    annotated_frame = process_person_detections(
+                        detections, annotated_frame, camera_id=self.id,
+                        record=track_ran)
 
-                if cls_id != 0 or conf <= 0.4:
-                    continue
+                    if track_id not in self.loitering_tracker:
+                        self.loitering_tracker[track_id] = {
+                            'positions': deque(maxlen=150),
+                            'start_time': current_time,
+                            'ema_movement': 0.0,
+                            'running_state': False,
+                            'running_negative_counter': 0
+                        }
+                    self.loitering_tracker[track_id]['positions'].append(
+                        (center_x, center_y, current_time))
+                    self.loitering_tracker[track_id]['last_seen'] = current_time
 
-                person_detected = True
-                persons_in_frame += 1
+                    track_speed = 0.0
+                    positions = self.loitering_tracker[track_id]['positions']
+                    if len(positions) >= 2:
+                        total_dist = 0.0
+                        total_dt = 0.0
+                        for i in range(1, len(positions)):
+                            x0, y0, t0 = positions[i - 1]
+                            x1p, y1p, t1p = positions[i]
+                            total_dist += math.hypot(x1p - x0, y1p - y0)
+                            total_dt += max(1e-3, t1p - t0)
+                        if total_dt > 0:
+                            track_speed = total_dist / total_dt
 
-                x1, y1, x2, y2 = map(int, box.xyxy[0])
-                center_x, center_y = (x1 + x2) // 2, (y1 + y2) // 2
+                    h, w = rgb_frame.shape[:2]
+                    x1c, y1c = max(0, x1), max(0, y1)
+                    x2c, y2c = min(w, x2), min(h, y2)
+                    person_roi = rgb_frame[y1c:y2c, x1c:x2c]
 
-                # Virtual fence check for this person.
-                if ENABLE_VIRTUAL_FENCE:
-                    for zone_event in virtual_fence.evaluate(
-                            track_id,
-                            (center_x / frame.shape[1], center_y / frame.shape[0]),
-                            label='person'):
-                        _handle_zone_event(zone_event)
+                    pose_metrics = self._last_pose_metrics.get(track_id)
+                    adjusted_landmarks = None
+                    confidence = 1.0
+                    _t = time.perf_counter()
 
-                detections = [(track_id, x1, y1, x2, y2, "person")]
-                annotated_frame = process_person_detections(detections, annotated_frame, camera_id=CAMERA_ID)
-
-                if track_id not in loitering_tracker:
-                    loitering_tracker[track_id] = {
-                        'positions': deque(maxlen=150),
-                        'start_time': current_time,
-                        'ema_movement': 0.0,
-                        'running_state': False,
-                        'running_negative_counter': 0
-                    }
-                loitering_tracker[track_id]['positions'].append((center_x, center_y, current_time))
-                loitering_tracker[track_id]['last_seen'] = current_time
-
-                track_speed = 0.0
-                positions = loitering_tracker[track_id]['positions']
-                if len(positions) >= 2:
-                    total_dist = 0.0
-                    total_dt = 0.0
-                    for i in range(1, len(positions)):
-                        x0, y0, t0 = positions[i - 1]
-                        x1p, y1p, t1p = positions[i]
-                        total_dist += math.hypot(x1p - x0, y1p - y0)
-                        total_dt += max(1e-3, t1p - t0)
-                    if total_dt > 0:
-                        track_speed = total_dist / total_dt
-
-                h, w = rgb_frame.shape[:2]
-                x1c, y1c = max(0, x1), max(0, y1)
-                x2c, y2c = min(w, x2), min(h, y2)
-                person_roi = rgb_frame[y1c:y2c, x1c:x2c]
-
-                pose_metrics = None
-                adjusted_landmarks = None
-                confidence = 1.0
-                _t = time.perf_counter()
-
-                if person_roi is not None and person_roi.size > 0:
-                    # FIX: MediaPipe cost scales with input size, and cost multiplies by
-                    # how many people are in frame (one pose.process() call per person,
-                    # per frame). Downsizing each crop before processing is a real,
-                    # low-risk speed win with multiple people — landmarks come back
-                    # normalized 0-1 regardless of input size, and adjusted_landmarks
-                    # below already maps them using the ORIGINAL bbox (x1,y1,x2,y2),
-                    # so accuracy of the final on-frame position is unaffected.
-                    roi_h, roi_w = person_roi.shape[:2]
-                    max_dim = max(roi_h, roi_w)
-                    if max_dim > POSE_ROI_MAX_DIM:
-                        scale = POSE_ROI_MAX_DIM / max_dim
-                        person_roi_for_pose = cv2.resize(
-                            person_roi, (max(1, int(roi_w * scale)), max(1, int(roi_h * scale)))
-                        )
-                    else:
-                        person_roi_for_pose = person_roi
-                    pose_results = pose.process(person_roi_for_pose)
-
-                    if pose_results and pose_results.pose_landmarks:
-                        poses_in_frame += 1
-
-                        adjusted_landmarks = []
-                        for landmark in pose_results.pose_landmarks.landmark:
-                            adjusted_landmarks.append(
-                                landmark_pb2.NormalizedLandmark(
-                                    x=(landmark.x * (x2 - x1) + x1) / frame.shape[1],
-                                    y=(landmark.y * (y2 - y1) + y1) / frame.shape[0],
-                                    z=landmark.z,
-                                    visibility=landmark.visibility
-                                )
+                    if (pose_ran and person_roi is not None
+                            and person_roi.size > 0):
+                        roi_h, roi_w = person_roi.shape[:2]
+                        max_dim = max(roi_h, roi_w)
+                        if max_dim > POSE_ROI_MAX_DIM:
+                            scale = POSE_ROI_MAX_DIM / max_dim
+                            person_roi_for_pose = cv2.resize(
+                                person_roi,
+                                (max(1, int(roi_w * scale)), max(1, int(roi_h * scale)))
                             )
-
-                        for landmark in adjusted_landmarks:
-                            if landmark.visibility > 0.5:
-                                lx = int(landmark.x * frame.shape[1])
-                                ly = int(landmark.y * frame.shape[0])
-                                cv2.circle(annotated_frame, (lx, ly), 3, (0, 255, 255), -1)
-
-                        # FIX: look up THIS track's own previous pose/time, never a
-                        # shared global — see note above pose_history_by_track.
-                        track_pose_hist = pose_history_by_track[track_id]
-                        prev_landmarks, prev_time = (track_pose_hist[-1] if track_pose_hist else (None, None))
-                        dt = (current_time - prev_time) if prev_time else None
-
-                        pose_metrics = pose_analyzer.calculate_pose_metrics(
-                            adjusted_landmarks, prev_landmarks=prev_landmarks, dt=dt
-                        )
-
-                        movement_raw = pose_metrics.get('movement_intensity', 0.0) if pose_metrics else 0.0
-                        t_size = torso_size(adjusted_landmarks) if adjusted_landmarks else 1.0
-                        normalized_movement = movement_raw / t_size
-
-                        frame_width = frame.shape[1] if frame is not None else 640
-                        running_speed_threshold = RUNNING_SPEED_FRACTION * frame_width
-
-                        is_running_by_speed = track_speed > running_speed_threshold
-                        is_running_by_movement = normalized_movement > RUNNING_MOVEMENT_THRESHOLD
-
-                        if DEBUG_RUNNING_LOG:
-                            print(f"TRACK {track_id}: speed={track_speed:.1f}px/s thr={running_speed_threshold:.1f} "
-                                  f"norm_mv={normalized_movement:.4f} thr={RUNNING_MOVEMENT_THRESHOLD} "
-                                  f"is_speed={is_running_by_speed} is_mv={is_running_by_movement}")
-
-                        # FIX: this is now the ONLY classification pass per frame.
-                        if is_running_by_speed and is_running_by_movement:
-                            label, confidence = 'running', 0.9
                         else:
-                            label, confidence = pose_analyzer.classify_behavior(pose_metrics)
+                            person_roi_for_pose = person_roi
+                        pose_results = self.pose.process(person_roi_for_pose)
 
-                        track_behavior_buf = behavior_buffer_by_track[track_id]
-                        track_behavior_buf.append(label)
-                        track_pose_hist.append((adjusted_landmarks, current_time))
-                        recent_behaviors_log.append({'track_id': track_id, 'behavior': label, 'time': current_time})
+                        if pose_results and pose_results.pose_landmarks:
+                            poses_in_frame += 1
 
-                # Issue 2: pose cost is per person per frame, so this is the stage
-                # to watch in the log when several people are in frame. The ROI cap
-                # (POSE_ROI_MAX_DIM) is what keeps it from scaling with person size.
-                stage_ms['pose'] += (time.perf_counter() - _t) * 1000
+                            adjusted_landmarks = []
+                            for landmark in pose_results.pose_landmarks.landmark:
+                                adjusted_landmarks.append(
+                                    landmark_pb2.NormalizedLandmark(
+                                        x=(landmark.x * (x2 - x1) + x1) / frame.shape[1],
+                                        y=(landmark.y * (y2 - y1) + y1) / frame.shape[0],
+                                        z=landmark.z,
+                                        visibility=landmark.visibility
+                                    )
+                                )
 
-                # Stable behavior over sliding window (single source of truth, per track)
-                stable_behavior = 'normal'
-                track_behavior_buf = behavior_buffer_by_track[track_id]
-                if len(track_behavior_buf) == track_behavior_buf.maxlen:
-                    fall_count = track_behavior_buf.count('fall')
-                    running_count = track_behavior_buf.count('running')
-                    abnormal_count = track_behavior_buf.count('abnormal')
+                            # Draw body landmarks only. Face landmarks (0-10)
+                            # are not needed and clutter the face with dots.
+                            for lm_idx, landmark in enumerate(adjusted_landmarks):
+                                if lm_idx <= 10:
+                                    continue
+                                if landmark.visibility > 0.5:
+                                    lx = int(landmark.x * frame.shape[1])
+                                    ly = int(landmark.y * frame.shape[0])
+                                    cv2.circle(annotated_frame, (lx, ly), 3, (0, 255, 255), -1)
 
-                    if fall_count >= max(7, int(0.6 * track_behavior_buf.maxlen)):
-                        stable_behavior = 'fall'
-                    elif running_count >= RUNNING_CONFIRM_COUNT:
-                        stable_behavior = 'running'
-                    elif abnormal_count >= max(6, int(0.5 * track_behavior_buf.maxlen)):
-                        stable_behavior = 'abnormal'
+                            track_pose_hist = self.pose_history_by_track[track_id]
+                            prev_landmarks, prev_time = (
+                                track_pose_hist[-1] if track_pose_hist else (None, None))
+                            dt = (current_time - prev_time) if prev_time else None
 
-                # Persist a compact pose-sequence record when this track's confirmed
-                # behaviour changes (metadata only — never raw frames), backing the
-                # README's "pose sequences" storage claim.
-                if poses_in_frame and pose_behavior_persisted.get(track_id) != stable_behavior:
-                    pose_behavior_persisted[track_id] = stable_behavior  # behaviour changed
-                    try:
-                        event_store.append_pose_sequence(track_id, {
-                            'behavior': stable_behavior,
-                            'confidence': round(confidence, 3),
-                            'samples': len(pose_history_by_track[track_id]),
-                        })
-                    except Exception:
-                        pass
+                            pose_metrics = self.pose_analyzer.calculate_pose_metrics(
+                                adjusted_landmarks, prev_landmarks=prev_landmarks, dt=dt
+                            )
+                            self._last_pose_metrics[track_id] = pose_metrics
 
-                lt = loitering_tracker[track_id]
-                if stable_behavior == 'running':
-                    lt['running_state'] = True
-                    lt['running_negative_counter'] = 0
-                    current_behavior = 'running'
-                elif lt.get('running_state', False):
-                    lt['running_negative_counter'] += 1
-                    if lt['running_negative_counter'] >= RUNNING_HYSTERESIS_COUNT:
-                        lt['running_state'] = False
+                            movement_raw = (pose_metrics.get('movement_intensity', 0.0)
+                                            if pose_metrics else 0.0)
+                            t_size = torso_size(adjusted_landmarks) if adjusted_landmarks else 1.0
+                            normalized_movement = movement_raw / t_size
+
+                            frame_width = frame.shape[1] if frame is not None else 640
+                            running_speed_threshold = RUNNING_SPEED_FRACTION * frame_width
+
+                            is_running_by_speed = track_speed > running_speed_threshold
+                            is_running_by_movement = normalized_movement > RUNNING_MOVEMENT_THRESHOLD
+
+                            if DEBUG_RUNNING_LOG:
+                                print(f"TRACK {track_id}: speed={track_speed:.1f}px/s "
+                                      f"thr={running_speed_threshold:.1f} "
+                                      f"norm_mv={normalized_movement:.4f} "
+                                      f"thr={RUNNING_MOVEMENT_THRESHOLD} "
+                                      f"is_speed={is_running_by_speed} "
+                                      f"is_mv={is_running_by_movement}")
+
+                            if is_running_by_speed and is_running_by_movement:
+                                label, confidence = 'running', 0.9
+                            else:
+                                label, confidence = self.pose_analyzer.classify_behavior(pose_metrics)
+
+                            track_behavior_buf = self.behavior_buffer_by_track[track_id]
+                            track_behavior_buf.append(label)
+                            track_pose_hist.append((adjusted_landmarks, current_time))
+                            self.recent_behaviors_log.append(
+                                {'track_id': track_id, 'behavior': label,
+                                 'time': current_time, 'camera_id': self.id})
+
+                    stage_ms['pose'] += (time.perf_counter() - _t) * 1000
+
+                    stable_behavior = 'normal'
+                    track_behavior_buf = self.behavior_buffer_by_track[track_id]
+                    if len(track_behavior_buf) == track_behavior_buf.maxlen:
+                        fall_count = track_behavior_buf.count('fall')
+                        running_count = track_behavior_buf.count('running')
+                        abnormal_count = track_behavior_buf.count('abnormal')
+
+                        if fall_count >= max(7, int(0.6 * track_behavior_buf.maxlen)):
+                            stable_behavior = 'fall'
+                        elif running_count >= RUNNING_CONFIRM_COUNT:
+                            stable_behavior = 'running'
+                        elif abnormal_count >= max(6, int(0.5 * track_behavior_buf.maxlen)):
+                            stable_behavior = 'abnormal'
+
+                    if poses_in_frame and self.pose_behavior_persisted.get(track_id) != stable_behavior:
+                        self.pose_behavior_persisted[track_id] = stable_behavior
+                        try:
+                            event_store.append_pose_sequence(track_id, {
+                                'behavior': stable_behavior,
+                                'confidence': round(confidence, 3),
+                                'samples': len(self.pose_history_by_track[track_id]),
+                                'camera_id': self.id,
+                            })
+                        except Exception:
+                            pass
+
+                    lt = self.loitering_tracker[track_id]
+                    if stable_behavior == 'running':
+                        lt['running_state'] = True
                         lt['running_negative_counter'] = 0
-                        current_behavior = stable_behavior
-                    else:
                         current_behavior = 'running'
-                else:
-                    current_behavior = stable_behavior
+                    elif lt.get('running_state', False):
+                        lt['running_negative_counter'] += 1
+                        if lt['running_negative_counter'] >= RUNNING_HYSTERESIS_COUNT:
+                            lt['running_state'] = False
+                            lt['running_negative_counter'] = 0
+                            current_behavior = stable_behavior
+                        else:
+                            current_behavior = 'running'
+                    else:
+                        current_behavior = stable_behavior
 
-                current_time = time.time()
-                if current_behavior == 'fall' and current_time - last_alert_time > alert_cooldown:
-                    log_alert("Fall Detected", 0.95, "Consistent fall detected")
-                    last_alert_time = current_time
-                elif current_behavior == 'running' and current_time - last_alert_time > alert_cooldown:
-                    log_alert("Running Detected", 0.85, "Consistent running detected")
-                    last_alert_time = current_time
-                elif current_behavior == 'abnormal' and current_time - last_alert_time > alert_cooldown:
-                    log_alert("Abnormal Behavior", 0.75, "Consistent abnormal behavior")
-                    last_alert_time = current_time
+                    current_time = time.time()
+                    if (current_behavior == 'fall'
+                            and current_time - self.last_alert_time > self.alert_cooldown):
+                        log_alert("Fall Detected", 0.95, "Consistent fall detected",
+                                  camera_id=self.id, pipe=self)
+                        self.last_alert_time = current_time
+                    elif (current_behavior == 'running'
+                          and current_time - self.last_alert_time > self.alert_cooldown):
+                        log_alert("Running Detected", 0.85, "Consistent running detected",
+                                  camera_id=self.id, pipe=self)
+                        self.last_alert_time = current_time
+                    elif (current_behavior == 'abnormal'
+                          and current_time - self.last_alert_time > self.alert_cooldown):
+                        log_alert("Abnormal Behavior", 0.75, "Consistent abnormal behavior",
+                                  camera_id=self.id, pipe=self)
+                        self.last_alert_time = current_time
 
-                if current_behavior == "fall":
-                    color, text = (0, 0, 255), f"FALL DETECTED! ({confidence:.2f})"
-                elif current_behavior == "running":
-                    color, text = (0, 100, 255), f"Running Detected ({confidence:.2f})"
-                elif current_behavior == "abnormal":
-                    color, text = (0, 165, 255), f"Abnormal Behavior ({confidence:.2f})"
-                else:
-                    color, text = (0, 255, 0), f"Normal Activity ({confidence:.2f})"
+                    if current_behavior == "fall":
+                        color, text = (0, 0, 255), f"FALL DETECTED! ({confidence:.2f})"
+                    elif current_behavior == "running":
+                        color, text = (0, 100, 255), f"Running Detected ({confidence:.2f})"
+                    elif current_behavior == "abnormal":
+                        color, text = (0, 165, 255), f"Abnormal Behavior ({confidence:.2f})"
+                    else:
+                        color, text = (0, 255, 0), f"Normal Activity ({confidence:.2f})"
 
-                cv2.rectangle(annotated_frame, (x1, y1), (x2, y2), color, 2)
-                cv2.putText(annotated_frame, f"ID: {track_id} | {text}",
-                            (x1, y1 - 10), cv2.FONT_HERSHEY_SIMPLEX, 0.6, color, 2)
+                    cv2.rectangle(annotated_frame, (x1, y1), (x2, y2), color, 2)
+                    cv2.putText(annotated_frame, f"ID: {track_id} | {text}",
+                                (x1, y1 - 10), cv2.FONT_HERSHEY_SIMPLEX, 0.6, color, 2)
 
-                if pose_metrics:
-                    metrics_text = f"V:{pose_metrics['verticality']:.2f} M:{pose_metrics['movement_intensity']:.2f}"
-                    cv2.putText(annotated_frame, metrics_text,
-                                (x1, y2 + 20), cv2.FONT_HERSHEY_SIMPLEX, 0.4, (255, 255, 255), 1)
+                    if pose_metrics:
+                        metrics_text = (f"V:{pose_metrics['verticality']:.2f} "
+                                        f"M:{pose_metrics['movement_intensity']:.2f}")
+                        cv2.putText(annotated_frame, metrics_text,
+                                    (x1, y2 + 20), cv2.FONT_HERSHEY_SIMPLEX, 0.4,
+                                    (255, 255, 255), 1)
 
-                if current_behavior == "fall":
-                    overlay = annotated_frame.copy()
-                    cv2.rectangle(overlay, (0, 0), (frame.shape[1], 60), (0, 0, 255), -1)
-                    cv2.addWeighted(overlay, 0.3, annotated_frame, 0.7, 0, annotated_frame)
-                    cv2.putText(annotated_frame, "EMERGENCY: FALL DETECTED",
-                                (10, 40), cv2.FONT_HERSHEY_SIMPLEX, 1.0, (255, 255, 255), 2)
+                    if current_behavior == "fall":
+                        overlay = annotated_frame.copy()
+                        cv2.rectangle(overlay, (0, 0), (frame.shape[1], 60), (0, 0, 255), -1)
+                        cv2.addWeighted(overlay, 0.3, annotated_frame, 0.7, 0, annotated_frame)
+                        cv2.putText(annotated_frame, "EMERGENCY: FALL DETECTED",
+                                    (10, 40), cv2.FONT_HERSHEY_SIMPLEX, 1.0,
+                                    (255, 255, 255), 2)
 
-        night_vision.annotate(annotated_frame)
+            if pose_ran:
+                self._last_poses_in_frame = poses_in_frame
+            else:
+                poses_in_frame = self._last_poses_in_frame
 
-        # System info overlay
-        info_y = frame.shape[0] - 80
-        cv2.rectangle(annotated_frame, (0, info_y), (frame.shape[1], frame.shape[0]), (0, 0, 0), -1)
-        status = "ANALYZING" if person_detected else "MONITORING"
-        cv2.putText(annotated_frame, f"Status: {status}",
-                    (10, info_y + 15), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (255, 255, 255), 1)
-        cv2.putText(annotated_frame, f"Behavior: {current_behavior.upper()}",
-                    (10, info_y + 35), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (255, 255, 255), 1)
+            self.night_vision.annotate(annotated_frame)
 
-        # FIX: "Human Detections"/"Poses" now reflect what's in frame RIGHT NOW,
-        # not an ever-growing cumulative total. The old version incremented these
-        # every frame for every person, so a room with 4 people over 84 seconds
-        # read "951 Human Detections" — accurate as a running sum, but not what
-        # a live monitoring dashboard should show. Falls/Abnormal/Weapons remain
-        # genuinely cumulative below (they're event counts, which IS the right
-        # semantics for "how many times has this alert fired").
-        system_stats['total_detections'] = persons_in_frame
-        system_stats['pose_detections'] = poses_in_frame
-        system_stats['intrusions'] = virtual_fence.intrusions
-        system_stats['night_mode'] = night_vision.night_mode
-        system_stats['brightness'] = round(night_vision.brightness, 1)
-        system_stats['motion'] = night_motion
-        system_stats['c2_enabled'] = c2_client.enabled
-        system_stats['c2_sent'] = c2_client.sent
-        system_stats['c2_queued'] = c2_client.queue.qsize()
+            # System info overlay.
+            info_y = frame.shape[0] - 80
+            cv2.rectangle(annotated_frame, (0, info_y), (frame.shape[1], frame.shape[0]),
+                          (0, 0, 0), -1)
+            status = "ANALYZING" if person_detected else "MONITORING"
+            cv2.putText(annotated_frame, f"Camera: {self.id} | Status: {status}",
+                        (10, info_y + 15), cv2.FONT_HERSHEY_SIMPLEX, 0.5,
+                        (255, 255, 255), 1)
+            cv2.putText(annotated_frame, f"Behavior: {current_behavior.upper()}",
+                        (10, info_y + 35), cv2.FONT_HERSHEY_SIMPLEX, 0.5,
+                        (255, 255, 255), 1)
 
-        # Night-time movement alert — independent of the YOLO passes and
-        # therefore still works when models struggle with a dark frame.
-        if ENABLE_NIGHT_VISION and night_vision.night_mode and night_motion:
-            alert_throttled('night-motion', "Night-time Movement", 0.6,
-                            "Movement detected in low-light conditions", cooldown=10.0)
+            self.stats['total_detections'] = persons_in_frame
+            self.stats['pose_detections'] = poses_in_frame
+            self.stats['intrusions'] = self.virtual_fence.intrusions
+            self.stats['night_mode'] = self.night_vision.night_mode
+            self.stats['brightness'] = round(self.night_vision.brightness, 1)
+            self.stats['motion'] = night_motion
+            self.stats['c2_enabled'] = c2_client.enabled
+            self.stats['c2_sent'] = c2_client.sent
+            self.stats['c2_queued'] = c2_client.queue.qsize()
 
-        if frame_count % 10 == 0:
-            system_stats['fps'] = 10.0 / (time.time() - start_time)
-            start_time = time.time()
-        cv2.putText(annotated_frame, f"FPS: {system_stats['fps']:.1f}",
-                    (10, info_y + 55), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (255, 255, 255), 1)
+            if ENABLE_NIGHT_VISION and self.night_vision.night_mode and night_motion:
+                self.alert_throttled('night-motion', "Night-time Movement", 0.6,
+                                     "Movement detected in low-light conditions",
+                                     cooldown=10.0)
 
-        uptime = int(time.time() - system_stats['system_uptime'])
-        cv2.putText(annotated_frame, f"Uptime: {uptime // 60}:{uptime % 60:02d}",
-                    (frame.shape[1] - 120, info_y + 15), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (255, 255, 255), 1)
-        cv2.putText(annotated_frame, f"Poses: {system_stats['pose_detections']}",
-                    (frame.shape[1] - 120, info_y + 35), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (255, 255, 255), 1)
-        cv2.putText(annotated_frame, f"Weapons: {system_stats['weapons_detected']}",
-                    (frame.shape[1] - 120, info_y + 55), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (255, 255, 255), 1)
+            if frame_count % 10 == 0:
+                self.fps = 10.0 / max(1e-6, time.time() - start_time)
+                self.stats['fps'] = self.fps
+                start_time = time.time()
+            cv2.putText(annotated_frame, f"FPS: {self.stats['fps']:.1f}",
+                        (10, info_y + 55), cv2.FONT_HERSHEY_SIMPLEX, 0.5,
+                        (255, 255, 255), 1)
 
-        with lock:
-            ret, jpeg = cv2.imencode('.jpg', annotated_frame, [cv2.IMWRITE_JPEG_QUALITY, 80])
-            if ret:
-                latest_frame = jpeg.tobytes()
+            uptime = int(time.time() - self.stats['system_uptime'])
+            cv2.putText(annotated_frame, f"Uptime: {uptime // 60}:{uptime % 60:02d}",
+                        (frame.shape[1] - 130, info_y + 15),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.5, (255, 255, 255), 1)
+            cv2.putText(annotated_frame, f"Poses: {self.stats['pose_detections']}",
+                        (frame.shape[1] - 130, info_y + 35),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.5, (255, 255, 255), 1)
+            cv2.putText(annotated_frame, f"Weapons: {self.stats['weapons_detected']}",
+                        (frame.shape[1] - 130, info_y + 55),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.5, (255, 255, 255), 1)
 
-        # Issue 2: close out this frame's timing window and log the breakdown
-        # (see _log_stage_timing) so the real bottleneck is measured, not guessed.
-        stage_ms['frame_total'] += (time.perf_counter() - frame_start) * 1000
-        stage_frames += 1
-        if stage_frames >= STAGE_REPORT_EVERY_N_FRAMES:
-            _log_stage_timing(stage_ms, stage_frames, persons_in_frame, poses_in_frame)
-            stage_ms.clear()
-            stage_frames = 0
+            with self._lock:
+                ret, jpeg = cv2.imencode('.jpg', annotated_frame,
+                                         [cv2.IMWRITE_JPEG_QUALITY, JPEG_QUALITY])
+                if ret:
+                    self.latest_frame = jpeg.tobytes()
+                    self.latest_frame_seq += 1
 
-    grabber.release()
+            stage_ms['frame_total'] += (time.perf_counter() - frame_perf_start) * 1000
+            stage_frames += 1
+            if stage_frames >= STAGE_REPORT_EVERY_N_FRAMES:
+                _log_stage_timing(stage_ms, stage_frames, persons_in_frame,
+                                  poses_in_frame, camera_id=self.id)
+                stage_ms.clear()
+                stage_frames = 0
+
+
+# Build every camera pipeline now that StreamCamera is defined.
+_STREAM_CAMERAS = [
+    StreamCamera(cam["id"], cam["source"], cam["width"], cam["height"])
+    for cam in _ALL_CAMERA_ENTRIES
+]
+_PRIMARY_PIPELINE = _STREAM_CAMERAS[0]
+_CAMERA_BY_ID = {cam.id: cam for cam in _STREAM_CAMERAS}
+
+# Module-level aliases for the primary camera (used by the default API paths and
+# kept for backwards compatibility).
+vehicle_detector = _PRIMARY_PIPELINE.vehicle_detector
+face_detector = _PRIMARY_PIPELINE.face_detector
+anpr_reader = _PRIMARY_PIPELINE.anpr_reader
+virtual_fence = _PRIMARY_PIPELINE.virtual_fence
+night_vision = _PRIMARY_PIPELINE.night_vision
+object_detector = _PRIMARY_PIPELINE.object_detector
+
+print(f"AI models loaded for {len(_STREAM_CAMERAS)} camera(s): "
+      f"{', '.join(c.id for c in _STREAM_CAMERAS)}")
+_od_stats = object_detector.stats()
+if _od_stats["custom_weapon_model"]:
+    print(f"Custom weapon model classes: {_od_stats['model_classes']}")
+    print(f"Flagging as hazardous: {_od_stats['hazardous_classes']} "
+          "(override with HAZARDOUS_LABELS=knife,gun)")
+print(f"ANPR backend: {anpr_reader.backend} | Faces: "
+      f"{'on' if face_detector.available else 'unavailable'} | "
+      f"Zones: {len(virtual_fence.list_zones())} | "
+      f"C2: {'on' if c2_client.enabled else 'off'}")
+if ENABLE_VIRTUAL_FENCE and not virtual_fence.list_zones():
+    print("[VirtualFence] No zones loaded — draw one on the dashboard video "
+          "(Draw Zone button) or POST /api/zones.")
+
+
+def _pipeline_for(camera_id=None):
+    if camera_id and camera_id in _CAMERA_BY_ID:
+        return _CAMERA_BY_ID[camera_id]
+    return _PRIMARY_PIPELINE
+
+
+def _camera_listing():
+    """Uniform list of every configured camera for the dashboard/API."""
+    return [cam.public_stats() for cam in _STREAM_CAMERAS]
+
+
+def _reload_all_zones():
+    for cam in _STREAM_CAMERAS:
+        cam.virtual_fence.load()
 
 
 def generate_frames_from(cam):
+    last_seq = -1
     while True:
         with cam._lock:
             frame = cam.latest_frame
-        if frame is not None:
+            seq = cam.latest_frame_seq
+        if frame is not None and seq != last_seq:
+            last_seq = seq
             yield (b'--frame\r\n'
                    b'Content-Type: image/jpeg\r\n\r\n' + frame + b'\r\n')
-        time.sleep(0.033)
+        else:
+            # Poll quickly so a new frame goes out without extra stream delay.
+            time.sleep(0.005)
 
 
 def generate_frames():
-    global latest_frame, lock
-    while True:
-        with lock:
-            if latest_frame is not None:
-                yield (b'--frame\r\n'
-                       b'Content-Type: image/jpeg\r\n\r\n' + latest_frame + b'\r\n')
-        time.sleep(0.033)
+    return generate_frames_from(_PRIMARY_PIPELINE)
 
 
 @app.route('/')
@@ -1359,15 +1498,13 @@ def index():
 
 @app.route('/video_feed')
 def video_feed():
-    return Response(generate_frames(), mimetype='multipart/x-mixed-replace; boundary=frame')
+    return Response(generate_frames_from(_PRIMARY_PIPELINE),
+                    mimetype='multipart/x-mixed-replace; boundary=frame')
 
 
 @app.route('/video_feed/<camera_id>')
 def video_feed_camera(camera_id):
-    if camera_id == CAMERA_ID:
-        return Response(generate_frames(),
-                        mimetype='multipart/x-mixed-replace; boundary=frame')
-    cam = _STREAM_BY_ID.get(camera_id)
+    cam = _CAMERA_BY_ID.get(camera_id)
     if cam is None:
         return jsonify({'status': 'error', 'message': f'unknown camera {camera_id}'}), 404
     return Response(generate_frames_from(cam),
@@ -1386,111 +1523,137 @@ def get_alerts():
 
 @app.route('/api/stats')
 def get_stats():
-    payload = dict(system_stats)
-    payload['camera_id'] = CAMERA_ID
+    pipe = _pipeline_for(request.args.get('camera'))
+    payload = pipe.stats_snapshot()
     payload['cameras'] = _camera_listing()
     return jsonify(payload)
 
 
 @app.route('/api/test_alert')
 def test_alert():
-    log_alert("Test Alert", 0.95, "Manual test triggered")
+    log_alert("Test Alert", 0.95, "Manual test triggered",
+              camera_id=CAMERA_ID, pipe=_PRIMARY_PIPELINE)
     return jsonify({'status': 'success', 'message': 'Test alert generated'})
 
 
 @app.route('/api/behavior_history')
 def get_behavior_history():
-    total_pose_history = sum(len(h) for h in pose_history_by_track.values())
+    pipe = _pipeline_for(request.args.get('camera'))
+    total_pose_history = sum(len(h) for h in pipe.pose_history_by_track.values())
     return jsonify({
+        'camera_id': pipe.id,
         'pose_history_length': total_pose_history,
-        'active_tracks': len(pose_history_by_track),
-        'recent_behaviors': list(recent_behaviors_log)[-5:]
+        'active_tracks': len(pipe.pose_history_by_track),
+        'recent_behaviors': list(pipe.recent_behaviors_log)[-5:]
     })
 
 
 @app.route('/api/weapon_detections')
 def get_weapon_detections():
     weapon_alerts = [alert for alert in alerts_list if alert['type'] == 'Weapon Detected']
-    return jsonify({'weapon_alerts': weapon_alerts[:10], 'total_weapon_alerts': len(weapon_alerts)})
+    return jsonify({'weapon_alerts': weapon_alerts[:10],
+                    'total_weapon_alerts': len(weapon_alerts)})
 
 
 @app.route('/api/clear_alerts', methods=['POST'])
 def clear_alerts():
-    global alerts_list, system_stats
+    global alerts_list
     alerts_list = []
-    last_plate_by_track.clear()
-    anpr_attempted_tracks.clear()
-    vehicle_detector.reset_stats()
-    anpr_reader.reset_stats()
-    virtual_fence.reset_stats()
-    night_vision.reset_stats()
-    system_stats = {
-        'total_detections': system_stats['total_detections'],
-        'falls_detected': 0,
-        'abnormal_behaviors': 0,
-        'weapons_detected': 0,
-        'vehicles_detected': 0,
-        'vehicles_in_frame': 0,
-        'vehicles_by_type': {},
-        'faces_in_frame': 0,
-        'plates_read': 0,
-        'intrusions': 0,
-        'system_uptime': system_stats['system_uptime'],
-        'fps': system_stats['fps'],
-        'pose_detections': system_stats['pose_detections']
-    }
+    for cam in _STREAM_CAMERAS:
+        cam.reset_state()
     return jsonify({'status': 'success', 'message': 'Alerts cleared successfully'})
 
 
 @app.route('/api/detections')
 def get_detections():
     """Combined snapshot of every detector: vehicles, faces, plates, zones, night."""
-    return jsonify({
-        'vehicles': vehicle_detector.stats(),
-        'faces': face_detector.stats(),
-        'anpr': anpr_reader.stats(),
-        'fence': virtual_fence.stats(),
-        'night': night_vision.stats(),
-        'object_detector': object_detector.stats(),
-    })
+    pipe = _pipeline_for(request.args.get('camera'))
+    if pipe is _PRIMARY_PIPELINE:
+        payload = {
+            'vehicles': vehicle_detector.stats(),
+            'faces': face_detector.stats(),
+            'anpr': anpr_reader.stats(),
+            'fence': virtual_fence.stats(),
+            'night': night_vision.stats(),
+            'object_detector': object_detector.stats(),
+        }
+    else:
+        payload = pipe.detection_snapshot()
+    payload['camera_id'] = pipe.id
+    return jsonify(payload)
 
 
 @app.route('/api/vehicles')
 def get_vehicles():
-    return jsonify(vehicle_detector.stats())
+    pipe = _pipeline_for(request.args.get('camera'))
+    if pipe is _PRIMARY_PIPELINE:
+        return jsonify(vehicle_detector.stats())
+    return jsonify(pipe.vehicle_detector.stats())
 
 
 @app.route('/api/anpr')
 def get_anpr():
-    return jsonify(anpr_reader.stats())
+    pipe = _pipeline_for(request.args.get('camera'))
+    if pipe is _PRIMARY_PIPELINE:
+        return jsonify(anpr_reader.stats())
+    return jsonify(pipe.anpr_reader.stats())
 
 
 @app.route('/api/faces')
 def get_faces():
-    return jsonify(face_detector.stats())
+    pipe = _pipeline_for(request.args.get('camera'))
+    if pipe is _PRIMARY_PIPELINE:
+        return jsonify(face_detector.stats())
+    return jsonify(pipe.face_detector.stats())
 
 
 @app.route('/api/zones', methods=['GET', 'POST'])
 def zones():
-    """List zones, or add one with {"name", "points" (>=3 normalised [x,y]), "dwell_seconds"}."""
+    """List zones, or add one drawn on the dashboard.
+
+    POST body: {"name", "points" (>=3 normalised [x,y]), "camera_id",
+                "dwell_seconds"}.
+    """
+    camera_id = request.args.get('camera')
     if request.method == 'POST':
         payload = request.get_json(silent=True) or {}
-        name = payload.get('name')
+        name = (payload.get('name') or '').strip()
         points = payload.get('points')
+        camera_id = payload.get('camera_id') or camera_id or CAMERA_ID
         if not name or not points or len(points) < 3:
             return jsonify({'status': 'error',
                             'message': 'name and points (>=3 [x,y] pairs) are required'}), 400
+        if camera_id not in _CAMERA_BY_ID:
+            return jsonify({'status': 'error',
+                            'message': f'unknown camera {camera_id}'}), 400
         try:
-            virtual_fence.add_zone(name, points, payload.get('dwell_seconds'))
+            clean_points = []
+            for p in points:
+                px, py = float(p[0]), float(p[1])
+                if not (0.0 <= px <= 1.0 and 0.0 <= py <= 1.0):
+                    raise ValueError('points must be normalised (0-1)')
+                clean_points.append([px, py])
+            fence = _CAMERA_BY_ID[camera_id].virtual_fence
+            fence.add_zone(name, clean_points, payload.get('dwell_seconds'),
+                           camera_id=camera_id)
+            _reload_all_zones()
         except Exception as exc:
             return jsonify({'status': 'error', 'message': str(exc)}), 400
-        return jsonify({'status': 'success', 'zones': virtual_fence.list_zones()})
-    return jsonify(virtual_fence.stats())
+        return jsonify({'status': 'success', 'camera_id': camera_id,
+                        'zones': fence.list_zones()})
+    pipe = _pipeline_for(camera_id)
+    return jsonify(pipe.virtual_fence.stats())
 
 
 @app.route('/api/zones/<name>', methods=['DELETE'])
 def delete_zone(name):
-    removed = virtual_fence.remove_zone(name)
+    camera_id = request.args.get('camera') or CAMERA_ID
+    if camera_id not in _CAMERA_BY_ID:
+        return jsonify({'status': 'error', 'message': f'unknown camera {camera_id}'}), 400
+    fence = _CAMERA_BY_ID[camera_id].virtual_fence
+    removed = fence.remove_zone(name, camera_id=camera_id)
+    if removed:
+        _reload_all_zones()
     return jsonify({'status': 'success' if removed else 'not_found'})
 
 
@@ -1508,11 +1671,13 @@ def c2_test():
 @app.route('/api/report')
 def generate_report():
     """Build a full snapshot report and persist it under data/reports/."""
+    primary_stats = _PRIMARY_PIPELINE.stats_snapshot()
+    primary_stats['cameras'] = _camera_listing()
     report = {
         'generated_at': datetime.now().strftime('%Y-%m-%d %H:%M:%S'),
         'system': 'Enhanced Smart Surveillance System v2.0',
         'camera_id': CAMERA_ID,
-        'stats': dict(system_stats),
+        'stats': primary_stats,
         'alerts_recent': alerts_list[:50],
         'detections': {
             'vehicles': vehicle_detector.stats(),
@@ -1522,6 +1687,12 @@ def generate_report():
             'night': night_vision.stats(),
             'object_detector': object_detector.stats(),
         },
+        'per_camera': [
+            {'camera_id': cam.id,
+             'stats': cam.stats_snapshot(),
+             'detections': cam.detection_snapshot()}
+            for cam in _STREAM_CAMERAS
+        ],
         'storage': event_store.stats(),
     }
     report['saved_to'] = event_store.save_report(report)
@@ -1531,14 +1702,11 @@ def generate_report():
 if __name__ == '__main__':
     print("Starting Enhanced Smart Surveillance System...")
     print(f"Camera source: {CAMERA_INDEX} @ {CAMERA_WIDTH}x{CAMERA_HEIGHT}")
+    print(f"Cameras: {', '.join(f'{c.id}={c.source}' for c in _STREAM_CAMERAS)}")
     os.makedirs('templates', exist_ok=True)
 
-    video_thread = threading.Thread(target=video_processing_thread, daemon=True)
-    video_thread.start()
-
-    # Additional cameras stream live into the same dashboard (no AI pipeline).
-    for _stream_cam in _STREAM_CAMERAS:
-        _stream_cam.start()
+    for _cam in _STREAM_CAMERAS:
+        _cam.start()
 
     print("Open your browser and go to: http://localhost:5000")
     app.run(host='0.0.0.0', debug=False, port=5000, use_reloader=False)

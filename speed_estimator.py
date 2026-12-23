@@ -5,7 +5,8 @@ from collections import deque, defaultdict
 import numpy as np
 import cv2
 
-# Per-track history (deque of (cx, cy, t, bbox_h, ppm_est))
+# Per-track history (deque of (cx, cy, t, bbox_h, ppm_est)), keyed by
+# (camera_id, track_id) so the same track id from two cameras never collides.
 track_histories = defaultdict(lambda: deque(maxlen=8))
 # Exponential moving average of speed (km/h)
 speed_ema = {}
@@ -71,7 +72,8 @@ def process_person_detections(detections, frame,
                               camera_id="Cam_1",
                               landmarks_map=None,
                               expected_person_height_m=DEFAULT_PERSON_HEIGHT_M,
-                              min_history_len=3):
+                              min_history_len=3,
+                              record=True):
     """
     detections: list of (track_id, x1, y1, x2, y2, label)
     landmarks_map: optional dict {track_id: (hip_x_pix, hip_y_pix)} to use torso center instead of bbox center
@@ -96,28 +98,35 @@ def process_person_detections(detections, frame,
         bbox_h = max(1.0, float(y2 - y1))
         ppm = compute_ppm_from_bbox(bbox_h, expected_person_height_m)
 
-        # push into history
-        hist = track_histories[track_id]
-        hist.append((float(cx), float(cy), now, float(bbox_h), ppm))
+        # push into history (camera-scoped key so multi-camera tracks are isolated)
+        speed_key = (camera_id, track_id)
+        pxps, used_ppm = 0.0, None
+        if record:
+            hist = track_histories[speed_key]
+            hist.append((float(cx), float(cy), now, float(bbox_h), ppm))
 
-        # only compute if we have enough samples (reduces false spikes)
-        speed_kmph, pxps, used_ppm = _estimate_velocity_regression(list(hist))  # km/h or None
+            # only compute if we have enough samples (reduces false spikes)
+            speed_kmph, pxps, used_ppm = _estimate_velocity_regression(list(hist))
 
-        # update EMA smoothing
-        prev = speed_ema.get(track_id)
-        if speed_kmph is not None:
-            if prev is None:
-                smoothed = speed_kmph
+            # update EMA smoothing
+            prev = speed_ema.get(speed_key)
+            if speed_kmph is not None:
+                if prev is None:
+                    smoothed = speed_kmph
+                else:
+                    smoothed = (1 - EMA_ALPHA) * prev + EMA_ALPHA * speed_kmph
+                speed_ema[speed_key] = float(smoothed)
             else:
-                smoothed = (1 - EMA_ALPHA) * prev + EMA_ALPHA * speed_kmph
-            speed_ema[track_id] = float(smoothed)
-        else:
-            # no conversion available; keep prior smoothed speed if any
-            smoothed = prev if prev is not None else None
+                # no conversion available; keep prior smoothed speed if any
+                smoothed = prev if prev is not None else None
 
-        # fallback: convert px/s to km/h using last ppm if possible
-        if smoothed is None and pxps and used_ppm:
-            smoothed = (pxps / used_ppm) * 3.6
+            # fallback: convert px/s to km/h using last ppm if possible
+            if smoothed is None and pxps and used_ppm:
+                smoothed = (pxps / used_ppm) * 3.6
+        else:
+            # Tracking is throttled on this frame: keep the last speed and do
+            # not add a duplicate position sample (would distort the estimate).
+            smoothed = speed_ema.get(speed_key)
 
         # treat micro-speeds as zero
         if smoothed is None:
@@ -150,4 +159,5 @@ def cleanup_stale_tracks(max_age_sec=5.0):
             remove.append(tid)
     for tid in remove:
         track_histories.pop(tid, None)
-        speed_ema.pop(tid, None)
+        if tid in speed_ema:
+            speed_ema.pop(tid, None)

@@ -21,12 +21,18 @@ CASCADE_FILE_ALT = "haarcascade_profileface.xml"
 
 class FaceDetector:
     def __init__(self, enabled=True, scale_factor=1.1, min_neighbors=5,
-                 min_size=(30, 30), privacy_blur=False):
+                 min_size=(30, 30), privacy_blur=False, max_width=None):
         self.enabled = enabled
         self.scale_factor = scale_factor
         self.min_neighbors = min_neighbors
         self.min_size = min_size
         self.privacy_blur = privacy_blur
+        # Haar cascades are ~4x slower on a 640-wide frame than on a 320-wide
+        # frame. Run detection on a downscaled gray copy and scale the boxes
+        # back, so the full-resolution display/overlay is unchanged.
+        self.max_width = int(
+            max_width if max_width is not None
+            else os.environ.get("FACE_DETECT_MAX_WIDTH", "320"))
 
         self.cascade = self._load(CASCADE_FILE)
         self.cascade_alt = self._load(CASCADE_FILE_ALT)
@@ -55,17 +61,28 @@ class FaceDetector:
         try:
             if gray is None:
                 gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+            scale = 1.0
+            if self.max_width and gray.shape[1] > self.max_width:
+                scale = self.max_width / float(gray.shape[1])
+                gray = cv2.resize(
+                    gray,
+                    (max(1, int(round(gray.shape[1] * scale))),
+                     max(1, int(round(gray.shape[0] * scale)))),
+                    interpolation=cv2.INTER_AREA,
+                )
+            min_size = (max(8, int(round(self.min_size[0] * scale))),
+                        max(8, int(round(self.min_size[1] * scale))))
             gray = cv2.equalizeHist(gray)
             faces = self.cascade.detectMultiScale(
                 gray, scaleFactor=self.scale_factor,
-                minNeighbors=self.min_neighbors, minSize=self.min_size,
+                minNeighbors=self.min_neighbors, minSize=min_size,
             )
             boxes = [tuple(int(v) for v in f) for f in faces]
             if self.cascade_alt is not None:
                 try:
                     profile = self.cascade_alt.detectMultiScale(
                         gray, scaleFactor=self.scale_factor,
-                        minNeighbors=self.min_neighbors, minSize=self.min_size,
+                        minNeighbors=self.min_neighbors, minSize=min_size,
                     )
                     # Keep only profile boxes that don't heavily overlap a frontal one.
                     for p in profile:
@@ -74,6 +91,9 @@ class FaceDetector:
                             boxes.append(p)
                 except Exception:
                     pass
+            if scale < 1.0:
+                inv = 1.0 / scale
+                boxes = [tuple(int(round(v * inv)) for v in b) for b in boxes]
             self.last_count = len(boxes)
             self.last_faces = boxes
             return boxes

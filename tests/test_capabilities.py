@@ -316,6 +316,18 @@ class VirtualFenceTests(unittest.TestCase):
         self.fence.drop_tracks(set())
         self.assertEqual(self.fence.track_state, {})
 
+    def test_zones_are_scoped_to_their_camera(self):
+        # Two cameras share one zones.json but only see their own zones.
+        cam_a = VirtualFence(config_path=self.config, camera_id="Cam_A")
+        cam_b = VirtualFence(config_path=self.config, camera_id="Cam_B")
+        cam_a.add_zone("A-zone", _square(), camera_id="Cam_A")
+        cam_b.load()
+        self.assertEqual([z["name"] for z in cam_a.list_zones()], ["A-zone"])
+        self.assertEqual(cam_b.list_zones(), [])
+        self.assertEqual(cam_b.evaluate(1, (0.5, 0.5)), [])
+        self.assertTrue(cam_a.remove_zone("A-zone", camera_id="Cam_A"))
+        self.assertEqual(cam_a.list_zones(), [])
+
 
 # --------------------------------------------------------------------- helpers
 class HelperTests(unittest.TestCase):
@@ -410,7 +422,9 @@ class ObjectDetectorInferenceTests(unittest.TestCase):
         detector = ObjectDetector("yolov8n.pt")
         self.assertFalse(detector.is_custom)
         self.assertIn("knife", detector.hazardous_labels)
-        self.assertIn("bottle", detector.hazardous_labels)
+        # bottle/scissors were removed: they caused pen/folded-paper false alerts
+        self.assertNotIn("bottle", detector.hazardous_labels)
+        self.assertNotIn("scissors", detector.hazardous_labels)
         self.assertNotIn("handgun", detector.hazardous_labels)
 
     def test_custom_model_treats_every_class_as_hazardous(self):
@@ -440,9 +454,9 @@ class ObjectDetectorInferenceTests(unittest.TestCase):
 class AppWiringTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        with open(os.path.join(ROOT, "app.py")) as fh:
+        with open(os.path.join(ROOT, "app.py"), encoding="utf-8") as fh:
             cls.app_src = fh.read()
-        with open(os.path.join(ROOT, "templates", "index.html")) as fh:
+        with open(os.path.join(ROOT, "templates", "index.html"), encoding="utf-8") as fh:
             cls.html = fh.read()
 
     def test_all_new_modules_are_imported_by_app(self):
