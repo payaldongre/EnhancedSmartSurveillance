@@ -724,32 +724,6 @@ Also make sure the terminal was opened with the environment that has the CUDA bu
 
 ---
 
-<a id="deployment"></a>
-## 📦 Hosting & `.exe` Packaging
-
-Short answer: **both are possible**, with some limits.
-
-### Host it for plug-and-play use
-
-- **LAN / single PC hosting:** the app already listens on `0.0.0.0:5000`. Run it on a machine connected to the cameras; other devices on the same network open `http://<host-ip>:5000`. IP/RTSP cameras work over the network; a USB webcam must be attached to the host machine.
-- **Better than the Flask dev server:** run the Flask app with **Waitress** (Windows) or **Gunicorn** (Linux) and put it behind a reverse proxy (Caddy/Nginx) for HTTPS.
-- **Internet hosting:** do **not** expose the Flask dev server directly. Add a login/auth layer first (the dashboard currently has no login), use HTTPS, and restrict firewall rules. A cloud GPU VM is needed for smooth inference. MJPEG video needs a stable connection.
-- **Camera access:** a cloud server cannot see a USB webcam on your laptop unless you stream it to the server (phone IP camera, RTSP, or a tunnel).
-
-### Give it as a `.exe`
-
-- **Possible, but heavy.** PyInstaller or Nuitka can package a Python app, but this project includes PyTorch, CUDA libraries, MediaPipe, OpenCV and YOLO weights. A GPU build can be several GB.
-- **Recommended build style:** a **one-folder** build (not one-file), bundling `templates/`, `zones.json`, `models/` and `assets/`. Hidden imports for `ultralytics` and `mediapipe` usually need extra PyInstaller flags.
-- **GPU build caveat:** the target PC needs a compatible NVIDIA driver; bundling CUDA DLLs makes the package very large. A CPU build is smaller but slower.
-- **Simpler plug-and-play alternative:** ship the project folder with a prepared environment (or a setup script) and a `run.bat` that activates the environment and starts `app.py`. This is more reliable than a single `.exe` for this stack.
-- Windows may show a SmartScreen warning for unsigned `.exe` files.
-
-> A packaging script is not included yet. It can be added as a separate step if needed.
-
-<p align="right"><a href="#top">↑ Back to top</a></p>
-
----
-
 <a id="future-scope"></a>
 ## 📌 Future Scope
 
